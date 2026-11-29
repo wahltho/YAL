@@ -7296,9 +7296,8 @@ sasl.registerCommandHandler(my_command_toggleprobeheat, 0, P.toggleprobeheat_)
 function P.isAntiIceSpeechQuiet()
     if P.isAutoUnicomGoAroundActive() then return false end
     if get(P.airgroundsensor) == def.ON then
-        -- Reuse the existing After Landing low-speed boundary, including high-speed rollout.
-        return P.flightstate >= def.FLIGHTSTATEAPPROACH and P.flightstate < def.FLIGHTSTATESHUTDOWN
-            and (tonumber(get(P.groundspeed)) or 45) >= 45
+        -- Accepted After Landing starts advance this existing state to TAXITOGATE.
+        return P.flightstate == def.FLIGHTSTATEAPPROACH
     end
     if P.flightstate ~= def.FLIGHTSTATEAPPROACH then return false end
     local ra = tonumber(get(P.radioaltitude))

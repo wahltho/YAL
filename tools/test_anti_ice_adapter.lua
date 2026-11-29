@@ -522,13 +522,16 @@ tick(702)
 assert(#commands == 0 and #history == 4, "touchdown/high-speed rollout remains quiet and does not move switches")
 refs.gs = 44
 tick(703)
+assert(#commands == 0 and #history == 4, "low speed alone cannot end the landing quiet phase")
+yal.flightstate = def.FLIGHTSTATETAXITOGATE
+tick(704)
 assert(refs.eng1 == def.OFF and refs.eng2 == def.OFF and refs.wing == def.OFF and #commands == 3,
-    "low-speed rollout resumes automatic actions from current ground demand")
+    "After Landing state resumes automatic actions from current ground demand")
 refs.airground, refs.agl = def.OFF, 300
 refs.phase = def.FMSFLIGHTPHASE_GO_AROUND
-tick(704)
+tick(705)
 assert(not yal.isAntiIceSpeechQuiet(), "actual go-around immediately releases final-only speech inhibition")
-tick(710)
+tick(711)
 assert(queued["caution:anti_ice:wing:inhibited"], "go-around evaluates current icing instead of replaying final advice")
 -- CYVR: wet climb through a transient warm TAT, without delaying switch commands.
 for _, scenario in ipairs({ "recovers", "stays warm", "forecast lost", "no forecast", "descent", "auto" }) do
@@ -737,7 +740,7 @@ tick(19)
 assert(not next(yal.conditionalSpeech.records) and #yal.commandtable == 0 and #commands == 2,
     "disable cancels pending advice and status without a switch action")
 
--- Final, touchdown and fast rollout share one gate for Auto and Advice, including a bounce.
+-- Final, touchdown and rollout stay quiet until After Landing starts, including a bounce.
 for _, adviceMode in ipairs({ false, true }) do
     resetReplay(adviceMode, "managed")
     refs.tat, refs.sat, refs.precipitation, refs.iceleft = 5, -5, 0.02, 0.02
@@ -760,20 +763,25 @@ for _, adviceMode in ipairs({ false, true }) do
     assert(#commands == 0 and #yal.commandtable == 0, "high-speed rollout and the 45-knot boundary remain quiet")
     refs.gs = 44
     tick(12)
+    refs.gs = 0
+    tick(13)
+    assert(#commands == 0 and #yal.commandtable == 0, "even stopped remains quiet before After Landing")
+    yal.flightstate = def.FLIGHTSTATETAXITOGATE
+    tick(14)
     if adviceMode then
         assert(#commands == 0 and pendingKey("advice:anti_ice:engine")
             and pendingKey("advice:anti_ice:wing")[2] == "Set wing anti ice off.",
-            "rollout advises the current engine/wing state without executing it")
+            "After Landing advises the current engine/wing state without executing it")
     else
         assert(#commands == 3 and refs.eng1 == def.OFF and refs.eng2 == def.OFF and refs.wing == def.OFF,
-            "rollout completes the deferred OFF exactly once per switch")
+            "After Landing completes the deferred OFF exactly once per switch")
     end
     refs.eng1, refs.eng2, refs.wing = def.OFF, def.OFF, def.OFF
-    tick(13)
+    tick(15)
     assert(not pendingKey("advice:anti_ice:engine") and not pendingKey("advice:anti_ice:wing"),
         "satisfied rollout advice cannot linger; Auto readbacks retain their existing one-off semantics")
     refs.wing = def.ON
-    tick(14)
+    tick(16)
     assert(yal.antiIceRuntime.wing_demand == nil and refs.wing == def.ON,
         "a later manual ground Wing selection is not a deferred landing action")
 end
@@ -803,4 +811,71 @@ for _, id in ipairs({ def.TURNAROUNDENGINESHUTDOWNPROCEDURE, def.FINALENGINESHUT
     yal.configvalues[def.CONFIGAUTOANTIICE] = def.ON
     yal.antiIceRuntime.engine_demand = true
 end
+
+-- Real automatic/manual procedure acceptance is the authority, not speed or a trigger attempt.
+yal.battery, yal.flightstatedr = "battery", "flightstate"
+local savedResetLoop, savedSaveLoop = yal.resetLoopState, yal.saveLoopState
+yal.resetLoopState = function(loop) loop.stepindex, loop.speechEpoch = 0, (loop.speechEpoch or 0) + 1 end
+yal.saveLoopState = function() end
+for _, adviceMode in ipairs({ false, true }) do
+    for _, manual in ipairs({ false, true }) do
+        for _, demand in ipairs({ "on", "off", "satisfied" }) do
+            resetReplay(adviceMode, manual and "legacy" or "managed")
+            refs.battery = def.ON
+            refs.agl, refs.gs, refs.tat, refs.sat, refs.precipitation = 800, 120, 5, -5, 0.02
+            refs.eng1, refs.eng2, refs.wing = def.ON, def.ON, def.ON
+            if demand == "on" then refs.eng1, refs.eng2, refs.wing = def.OFF, def.OFF, def.OFF end
+            tick(0)
+            if demand == "off" then refs.tat = 15 end
+            tick(6)
+            tick(15)
+            assert(#commands == 0 and #yal.commandtable == 0, "Short Final defers current ON/OFF needs")
+            refs.airground, refs.agl, refs.gs, refs.sat = def.ON, 0, 44, demand == "off" and 15 or 5
+            -- Satisfied ground state includes Wing OFF, the normal landed configuration.
+            if demand == "satisfied" then refs.wing = def.OFF end
+            tick(16)
+            refs.gs = 0
+            tick(60)
+            assert(yal.isAntiIceSpeechQuiet() and #commands == 0 and #yal.commandtable == 0,
+                "touchdown, slow rollout and a stop do not free the landing gate")
+            yal.antiIceFinalQuiet = false
+            assert(yal.isAntiIceSpeechQuiet(), "reload before After Landing remains quiet without a remembered latch")
+
+            local proc = yal.proceduretable[def.AFTERLANDINGPROCEDURE]
+            proc.set = false
+            yal.loopStateTables = { { lock = def.NOPROCEDURE } }
+            yal.procedureloop1 = yal.loopStateTables[1]
+            yal.loopStateTables[1].lock = def.BEFORETAXIPROCEDURE
+            assert(not yal.triggerprocedure(def.AFTERLANDINGPROCEDURE, manual), "busy loop rejects start")
+            tick(61)
+            assert(yal.flightstate == def.FLIGHTSTATEAPPROACH and yal.isAntiIceSpeechQuiet() and #commands == 0,
+                "an unsuccessful After Landing attempt cannot release anti-ice")
+            assert(not pendingKey("advice:anti_ice:engine") and not pendingKey("advice:anti_ice:wing"))
+            yal.loopStateTables[1].lock = def.NOPROCEDURE
+            assert(yal.triggerprocedure(def.AFTERLANDINGPROCEDURE, manual))
+            assert(yal.flightstate == def.FLIGHTSTATETAXITOGATE and refs.flightstate == def.FLIGHTSTATETAXITOGATE
+                and yal.loopStateTables[1].lock == def.AFTERLANDINGPROCEDURE and not yal.isAntiIceSpeechQuiet(),
+                "real accepted automatic/manual start releases the gate immediately")
+            tick(62)
+            local target = demand == "off" and def.OFF or def.ON
+            if adviceMode then
+                assert(#commands == 0, "Advice mode never moves switches after procedure start")
+                local entry = pendingKey("advice:anti_ice:engine")
+                assert((demand == "satisfied" and entry == nil) or (entry and entry.conditional
+                    and yal.conditionalSpeech:valid(entry.conditional)), "only current unsatisfied demand is advised")
+            else
+                assert(refs.eng1 == target and refs.eng2 == target
+                    and #commands == (demand == "off" and 3 or demand == "on" and 2 or 0),
+                    "Auto applies only the current demand after accepted procedure start")
+            end
+            -- An already accepted state stays released if the procedure is stopped or YAL is reloaded.
+            yal.loopStateTables[1].lock = def.NOPROCEDURE
+            yal.antiIceFinalQuiet = true
+            assert(not yal.isAntiIceSpeechQuiet(), "release follows persisted flight state, not a live loop lock")
+            yal.flightstate = def.FLIGHTSTATEPREFLIGHT
+            assert(not yal.isAntiIceSpeechQuiet(), "a new preflight does not inherit the landing quiet latch")
+        end
+    end
+end
+yal.resetLoopState, yal.saveLoopState = savedResetLoop, savedSaveLoop
 print("test_anti_ice_adapter: all checks passed")
