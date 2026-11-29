@@ -97,11 +97,14 @@ do
         assertTrue(held.engine_demand, "already ON bridges the same distant layer")
     end
     local invalid = copy(distant, { temperature_altitudes_m = {} })
-    for t = 107, 196 do
+    local deadline = math.max(107 + antiIce.ENGINE_AIRBORNE_CLEAR_STABLE_SEC, held.engine_forecast_until)
+    local acceptedUntil = held.engine_forecast_until
+    for t = 107, deadline - 1 do
         held = update(held, t, invalid)
-        assertTrue(held.engine_demand, "forecast loss grace then stable-clear interval")
+        assertTrue(held.engine_demand, "accepted corridor and stable-clear interval survive forecast loss")
+        assertEqual(held.engine_forecast_until, acceptedUntil, "missing forecast never extends accepted deadline")
     end
-    held = update(held, 197, invalid)
+    held = update(held, deadline, invalid)
     assertFalse(held.engine_demand, "permanently unavailable forecast cannot hold protection forever")
 end
 
@@ -180,7 +183,11 @@ state, result = update(state, 50)
 state, result = update(state, 79)
 assertTrue(result.engine_demand, "engine anti-ice remains on before combined clear latch")
 state, result = update(state, 80)
-assertFalse(result.engine_demand, "engine anti-ice clears after sixty stable dry seconds")
+assertTrue(result.engine_demand, "former sixty-second release cannot split an airborne episode")
+state, result = update(state, 229)
+assertTrue(result.engine_demand, "engine completes its airborne clear confirmation")
+state, result = update(state, 230)
+assertFalse(result.engine_demand, "engine anti-ice clears after stable airborne dryness")
 
 state, result = update(nil, 0, { frame_ice_right = 0.02 })
 state, result = update(state, 6, { frame_ice_right = 0.02 })
@@ -397,10 +404,12 @@ assertTrue(result.wing_demand, "cleared structural ice does not release wing dem
 state, result = update(state, 79, { frame_ice_left = 0, ice_delta = -0.0001 })
 assertTrue(result.engine_demand, "negative ice delta remains latched before combined clear interval")
 state, result = update(state, 80, { frame_ice_left = 0, ice_delta = -0.0001 })
-assertFalse(result.engine_demand, "negative ice delta cannot hold engine demand indefinitely")
+assertTrue(result.engine_demand, "engine retains its independent airborne clear delay")
 assertTrue(result.wing_demand, "wing clear interval is independent of engine demand")
 state, result = update(state, 140, { frame_ice_left = 0, ice_delta = -0.0001 })
 assertFalse(result.wing_demand, "negative ice delta does not hold wing protection indefinitely")
+state, result = update(state, 230, { frame_ice_left = 0, ice_delta = -0.0001 })
+assertFalse(result.engine_demand, "negative ice delta cannot hold engine demand indefinitely")
 
 for _, ongoing in ipairs({
     { in_cloud_layer = true },
@@ -438,10 +447,11 @@ state, result = antiIce.update(state, copy(base, copy(earlyDescent, { now = 100 
 state, result = antiIce.update(state, copy(base, copy(earlyDescent, { now = 300 })))
 assertTrue(result.wing_demand, "sustained upcoming descent layer bridges an ice-free gap")
 assertEqual(state.wing_clear_since, nil, "qualifying forecast resets the wing clear interval")
+local wingDeadline = math.max(301 + antiIce.WING_CLEAR_STABLE_SEC, state.wing_forecast_until)
 state, result = update(state, 301)
-state, result = update(state, 420)
-assertTrue(result.wing_demand, "wing remains ON before the post-corridor clear interval completes")
-state, result = update(state, 421)
+state, result = update(state, wingDeadline - 1)
+assertTrue(result.wing_demand, "wing retains the accepted corridor despite a revised empty profile")
+state, result = update(state, wingDeadline)
 assertFalse(result.wing_demand, "wing clears once the corridor and current icing stay absent")
 
 state, result = antiIce.update(nil, copy(base, copy(earlyDescent, { now = 0 })))
@@ -662,9 +672,11 @@ state, result = update(state, 16, { snow_ratio = 0.0054 })
 assertTrue(result.engine_demand, "liftoff preserves engine protection through the existing clear interval")
 state, result = update(state, 46, { snow_ratio = 0.0054 })
 state, result = update(state, 76, { snow_ratio = 0.0054 })
+assertTrue(result.engine_demand, "airborne clearing uses the longer airborne interval")
+state, result = update(state, 226, { snow_ratio = 0.0054 })
 assertFalse(result.engine_demand, "ground snow hysteresis does not change airborne moisture criteria")
-state, result = update(state, 77, copy(groundSnow, { snow_ratio = 0.0054 }))
-state, result = update(state, 137, copy(groundSnow, { snow_ratio = 0.0054 }))
+state, result = update(state, 227, copy(groundSnow, { snow_ratio = 0.0054 }))
+state, result = update(state, 287, copy(groundSnow, { snow_ratio = 0.0054 }))
 assertFalse(result.engine_demand, "a subsequent landing cannot reuse the previous ground snow latch")
 state, result = update(nil, 0, { snow_ratio = 0.02 })
 state, result = update(state, 15, { snow_ratio = 0.02 })
@@ -695,6 +707,95 @@ do
     assertFalse(s.engine_demand, "sustained dry eventually releases rain demand")
     s = rain(s, 383, 0.0099)
     assertFalse(s.engine_demand, "rain does not rearm inside hysteresis band")
+end
+
+-- Retain an accepted episode across valid-empty revisions, missing profiles and level-offs.
+for _, revision in ipairs({
+    { cloud_coverage = { 0.49 } },
+    { cloud_bases_m = { 100 }, cloud_tops_m = { 200 } },
+    { temperature_altitudes_m = {} },
+    { elevation_m = 20000 },
+    { vertical_speed_fpm = 0 }
+}) do
+    local s = update(nil, 0, earlyDescent)
+    s = update(s, 15, earlyDescent)
+    local acceptedUntil = s.engine_forecast_until
+    local revised = copy(earlyDescent, revision)
+    local releaseAt = math.max(16 + antiIce.ENGINE_AIRBORNE_CLEAR_STABLE_SEC, acceptedUntil)
+    for t = 16, releaseAt - 1 do
+        s = update(s, t, revised)
+        assertTrue(s.engine_demand, "forecast revision alone cannot end the accepted episode")
+        assertEqual(s.engine_forecast_until, acceptedUntil, "revisions cannot roll the accepted deadline")
+    end
+    s = update(s, releaseAt, revised)
+    assertFalse(s.engine_demand, "confirmed dryness eventually releases an episode without useful forecast")
+    assertEqual(s.engine_forecast_until, nil, "normal release discards the old forecast")
+    s = update(s, releaseAt + 1, earlyDescent)
+    assertEqual(s.engine_demand, nil, "genuine later re-entry needs a fresh confirmation")
+    s = update(s, releaseAt + 16, earlyDescent)
+    assertTrue(s.engine_demand, "genuine later re-entry starts a new icing episode")
+end
+
+-- Reloads adopt protection already selected; missing profiles cannot invent new ON demand.
+for _, switchesOn in ipairs({ false, true }) do
+    local s = update(nil, 0, { engine_switches_on = switchesOn, wing_switch_on = switchesOn })
+    s = update(s, 30, { engine_switches_on = switchesOn, wing_switch_on = switchesOn })
+    assertEqual(s.engine_demand, switchesOn, "reload respects existing protection during confirmation")
+    if switchesOn then
+        s = update(s, 120)
+        assertFalse(s.wing_demand, "adopted wing protection can clear without an optional profile")
+        s = update(s, 209)
+        assertTrue(s.engine_demand, "adopted engine protection gets the complete airborne clear interval")
+        s = update(s, 210)
+        assertFalse(s.engine_demand, "adopted engine protection eventually clears")
+    end
+end
+
+do
+    local s = update(nil, 0, earlyDescent)
+    s = update(s, 15, earlyDescent)
+    s = update(s, 16)
+    local missing = copy(base, { now = 196 })
+    missing.tat_c = nil
+    s = antiIce.update(s, missing)
+    assertTrue(s.engine_demand, "unknown temperature cannot confirm an OFF release")
+    s = update(s, 300)
+    assertTrue(s.engine_demand, "valid data starts a fresh clear interval after unknown temperature")
+    s = update(s, 480)
+    assertFalse(s.engine_demand, "fresh valid clear interval releases engine protection")
+end
+
+for _, override in ipairs({ { tat_c = 11 }, { climb_or_cruise = true, sat_c = -41 } }) do
+    local s = update(nil, 0, earlyDescent)
+    s = update(s, 15, earlyDescent)
+    s = update(s, 16, override)
+    s = update(s, 22, override)
+    assertFalse(s.engine_demand, "temperature safety overrides the accepted forecast")
+    assertEqual(s.engine_forecast_until, nil, "temperature inhibit discards forecast retention")
+end
+
+for _, reset in ipairs({ { enabled = false }, { airborne = false, engines_running = true }, { now = 0 } }) do
+    local s = update(nil, 0, earlyDescent)
+    s = update(s, 15, earlyDescent)
+    s = antiIce.update(s, copy(base, copy({ now = 16 }, reset)))
+    assertEqual(s.engine_forecast_until, nil, "disable, landing and clock reset discard forecast retention")
+    assertEqual(s.wing_forecast_until, nil, "no old wing forecast crosses lifecycle resets")
+end
+
+do
+    local wet = copy(ground, { precipitation_ratio = 0, hail_ratio = 0.01 })
+    local s = update(nil, 0, wet)
+    s = update(s, 15, wet)
+    for t = 16, 200 do
+        s = update(s, t, copy(wet, { hail_ratio = t % 2 == 0 and 0.0031 or 0.0099 }))
+        assertTrue(s.engine_demand, "ground hail hysteresis prevents threshold chatter")
+    end
+    s = update(s, 201, copy(wet, { hail_ratio = 0.003 }))
+    s = update(s, 231, copy(wet, { hail_ratio = 0.003 }))
+    s = update(s, 261, copy(wet, { hail_ratio = 0.003 }))
+    assertFalse(s.engine_demand, "ground hail clears through the existing ground timers")
+    assertFalse(s.ground_rain_active, "hail cannot seed the independent rain sensor")
+    assertFalse(s.ground_snow_active, "hail cannot seed the independent snow sensor")
 end
 
 print("test_anti_ice: all checks passed")

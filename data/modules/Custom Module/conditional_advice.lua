@@ -269,15 +269,17 @@ function M.attach(P, def, helpers, settings)
     guards.anti_ice = function(c)
         local result = P.antiIceSpeechResult
         if not result or cfg(def.CONFIGAUTOANTIICE) ~= def.ON or P.isAntiIceSpeechQuiet()
+            or cfg(def.CONFIGVOICEADVICEONLY) ~= def.ON
             or get(P.airgroundsensor) ~= c.ground then return false end
         if c.system == "engine" then
             if result.defer_engine_off_advice and not c.demand then return false end
             if not P.enginesrunning(def.BOTH) then return false end
-            if result.engine_demand ~= c.demand or result.engine_reason ~= c.reason then return false end
+            if result.engine_demand ~= c.demand or (not c.demand and result.engine_reason ~= c.reason) then return false end
             return c.demand == true and (n("eng1heatpos") == def.OFF or n("eng2heatpos") == def.OFF)
                 or c.demand == false and (n("eng1heatpos") == def.ON or n("eng2heatpos") == def.ON)
         end
-        return air() and result.wing_demand == c.demand and result.wing_reason == c.reason
+        return (air() or result.wing_reason == "on-ground")
+            and result.wing_demand == c.demand and result.wing_reason == c.reason
             and (c.demand == true and n("wingheatpos") == def.OFF or c.demand == false and n("wingheatpos") == def.ON)
     end
     guards.wing_inhibit = function(c)

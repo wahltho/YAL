@@ -1883,7 +1883,7 @@ function P.YalinitGlobal()
     P.windshieldIcingStarted = false
     P.windshieldIcingApplied = false
     P.antiIceRuntime = P.antiIceLogic.newState()
-    P.antiIceFinalQuiet, P.antiIceLandingCarry, P.antiIceClearOffReported = false, nil, false
+    P.antiIceFinalQuiet, P.antiIceMode = false, nil
     P.antiIceAdviceState = {
         engine = { key = nil, count = 0, spoken = 0, lastAt = nil },
         wing = { key = nil, count = 0, spoken = 0, lastAt = nil }
@@ -7294,10 +7294,15 @@ sasl.registerCommandHandler(my_command_toggleprobeheat, 0, P.toggleprobeheat_)
 
 --------------------------------------------------------------------------------------------------------------
 function P.isAntiIceSpeechQuiet()
-    if get(P.airgroundsensor) ~= def.OFF or P.flightstate ~= def.FLIGHTSTATEAPPROACH then return false end
+    if P.isAutoUnicomGoAroundActive() then return false end
+    if get(P.airgroundsensor) == def.ON then
+        -- Reuse the existing After Landing low-speed boundary, including high-speed rollout.
+        return P.flightstate >= def.FLIGHTSTATEAPPROACH and P.flightstate < def.FLIGHTSTATESHUTDOWN
+            and (tonumber(get(P.groundspeed)) or 45) >= 45
+    end
+    if P.flightstate ~= def.FLIGHTSTATEAPPROACH then return false end
     local ra = tonumber(get(P.radioaltitude))
     return (P.antiIceFinalQuiet == true or (ra ~= nil and ra >= 0 and ra <= 1000))
-        and not P.isAutoUnicomGoAroundActive()
 end
 
 function P.queueAntiIceStatus(text, key)
@@ -7455,9 +7460,10 @@ function P.queueAntiIceAdvice(system, stateName, text, now)
     if not state then return end
     local key = "advice:anti_ice:" .. system .. ":" .. stateName
     local result = P.antiIceSpeechResult or {}
-    local clearOff = system == "engine" and stateName == "off" and result.engine_reason == "icing-conditions-clear"
+    local clearOff = stateName == "off" and (system == "engine" and result.engine_reason == "icing-conditions-clear"
+        or system == "wing" and (result.wing_reason == "wing-anti-ice-clear" or result.wing_reason == "on-ground"))
     if clearOff then
-        if P.antiIceClearOffReported then return end
+        if state.clearReported then return end
         key = key .. ":clear"
     end
     if state.key == key and state.lastAt and (now - state.lastAt) < 30 then return end
@@ -7469,7 +7475,7 @@ function P.queueAntiIceAdvice(system, stateName, text, now)
             ground = get(P.airgroundsensor),
             reason = result[system .. "_reason"]
         }, "advice:anti_ice:" .. system, "advice")
-        if queued and clearOff then P.antiIceClearOffReported = true end
+        if queued and clearOff then state.clearReported = true end
     end
 end
 
@@ -7497,6 +7503,8 @@ function P.antiIceWingAdvice(demand, reason)
         return "Above flight level 350. Set wing anti ice off."
     elseif reason == "below-400-feet-agl" then
         return "Below 400 feet. Set wing anti ice off."
+    elseif reason == "on-ground" then
+        return "Set wing anti ice off."
     end
     return "Wing ice cleared. Set wing anti ice off."
 end
@@ -7514,6 +7522,16 @@ function P.antiIceCommandAllowed(lastCommandAt, now)
     return lastCommandAt == nil or (now - lastCommandAt) >= 6
 end
 
+function P.shouldKeepGroundAntiIceOn(wx, temperature)
+    local active = P.configvalues[def.CONFIGAUTOANTIICE] == def.ON
+        and (P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON or P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON)
+    if active and get(P.airgroundsensor) == def.ON and P.antiIceRuntime
+        and P.antiIceRuntime.context_active and P.antiIceRuntime.airborne == false then
+        return P.antiIceRuntime.engine_demand ~= false
+    end
+    return helpers.isGroundIcingCondition(wx, temperature)
+end
+
 function P.updateAntiIce()
     local automatic = P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON
         and P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON
@@ -7521,6 +7539,13 @@ function P.updateAntiIce()
     local enabled = P.configvalues[def.CONFIGAUTOANTIICE] == def.ON and (automatic or adviceOnly)
     local airborne = get(P.airgroundsensor) == def.OFF
     local now = tonumber(get(P.totalflighttimesec)) or 0
+    local mode = enabled and (adviceOnly and "advice" or "auto") or "off"
+    if P.antiIceMode ~= nil and P.antiIceMode ~= mode then
+        P.clearAntiIceSpeech("engine")
+        P.clearAntiIceSpeech("wing")
+        P.clearYalQueuedSpeech("status:anti_ice:combined")
+    end
+    P.antiIceMode = mode
     local cloudCoverage = {
         get(P.aircraftcloudcoverage1), get(P.aircraftcloudcoverage2), get(P.aircraftcloudcoverage3)
     }
@@ -7570,6 +7595,8 @@ function P.updateAntiIce()
         enabled = enabled,
         airborne = airborne,
         engines_running = airborne or P.enginesrunning(),
+        engine_switches_on = get(P.eng1heatpos) == def.ON and get(P.eng2heatpos) == def.ON,
+        wing_switch_on = get(P.wingheatpos) == def.ON,
         tat_c = get(P.tatdegc),
         sat_c = get(P.satdegc),
         climb_or_cruise = climbOrCruise,
@@ -7595,7 +7622,12 @@ function P.updateAntiIce()
     })
 
     P.antiIceSpeechResult = result
-    if result.reset or result.engine_demand == true then P.antiIceClearOffReported = false end
+    for _, system in ipairs({ "engine", "wing" }) do
+        local advice = P.antiIceAdviceState and P.antiIceAdviceState[system]
+        if advice and (result.reset or result[system .. "_changed"] and result[system .. "_demand"] == true) then
+            advice.clearReported = nil
+        end
+    end
     local quiet = P.isAntiIceSpeechQuiet()
     if quiet and not P.antiIceFinalQuiet then
         P.clearAntiIceSpeech("engine")
@@ -7605,11 +7637,11 @@ function P.updateAntiIce()
     end
     P.antiIceFinalQuiet = quiet
     if result.reset then
-        P.antiIceLandingCarry = nil
         P.clearAntiIceSpeech("engine")
         P.clearAntiIceSpeech("wing")
         P.clearYalQueuedSpeech("caution:anti_ice:wing:high_altitude")
         P.clearYalQueuedSpeech("caution:anti_ice:wing:inhibited")
+        P.clearYalQueuedSpeech("status:anti_ice:combined")
         P.antiIceLastEngineCommandAt = nil
         P.antiIceLastWingCommandAt = nil
         P.antiIceWingInhibitWarnedReason = nil
@@ -7678,14 +7710,7 @@ function P.updateAntiIce()
     local wingMismatch = result.wing_demand == true and get(P.wingheatpos) == def.OFF
         or result.wing_demand == false and get(P.wingheatpos) == def.ON
 
-    -- Do not replay the last unanswered final instruction on touchdown.
-    if quiet and engineMismatch then
-        P.antiIceLandingCarry = result.engine_demand
-    elseif airborne or not engineMismatch or result.engine_demand ~= P.antiIceLandingCarry then
-        P.antiIceLandingCarry = nil
-    end
-
-    if automatic then
+    if automatic and not quiet then
         if engineMismatch and P.antiIceCommandAllowed(P.antiIceLastEngineCommandAt, now) then
             if P.setEngineAntiIce(result.engine_demand and def.ON or def.OFF) then
                 P.antiIceLastEngineCommandAt = now
@@ -7701,7 +7726,7 @@ function P.updateAntiIce()
             P.antiIceLastWingCommandAt = nil
         end
     elseif adviceOnly and not quiet then
-        if engineMismatch and P.antiIceLandingCarry == nil and not result.defer_engine_off_advice then
+        if engineMismatch and not result.defer_engine_off_advice then
             P.queueAntiIceAdvice("engine", result.engine_demand and "on" or "off",
                 P.antiIceEngineAdvice(result.engine_demand, result.engine_reason), now)
         else

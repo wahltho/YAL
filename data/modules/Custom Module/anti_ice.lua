@@ -4,6 +4,7 @@ P.MOISTURE_ON_STABLE_SEC = 6
 P.MOISTURE_CLEAR_STABLE_SEC = 30
 P.ENGINE_ON_STABLE_SEC = 15
 P.ENGINE_CLEAR_STABLE_SEC = 30
+P.ENGINE_AIRBORNE_CLEAR_STABLE_SEC = 180
 P.TEMPERATURE_STABLE_SEC = 6
 P.STRUCTURAL_ICE_ON = 0.01
 P.STRUCTURAL_ICE_CLEAR = 0.003
@@ -30,7 +31,6 @@ P.LOOKAHEAD_MAX_ENTRY_SEC = 60
 P.LOOKAHEAD_DESCENT_MAX_ENTRY_SEC = 120
 P.LOOKAHEAD_MIN_CORRIDOR_SEC = 45
 P.LOOKAHEAD_REARM_MIN_CORRIDOR_SEC = 120
-P.LOOKAHEAD_LOSS_GRACE_SEC = 60
 
 local function finiteNumber(value)
     local number = tonumber(value)
@@ -122,8 +122,11 @@ function P.newState()
         moisture_reason = nil,
         ground_snow_active = false,
         ground_rain_active = false,
+        ground_hail_active = false,
         engine_eligible_since = nil,
         engine_clear_since = nil,
+        engine_forecast_until = nil,
+        wing_forecast_until = nil,
         structural_since = nil,
         structural_clear_since = nil,
         structural_active = nil,
@@ -338,11 +341,14 @@ local function updateMoistureState(state, input, now)
     local ground = input.airborne == false
     state.ground_rain_active = ground and groundPrecipActive(input.precipitation_ratio, state.ground_rain_active)
     state.ground_snow_active = ground and groundPrecipActive(input.snow_ratio, state.ground_snow_active)
+    state.ground_hail_active = ground and groundPrecipActive(input.hail_ratio, state.ground_hail_active)
     local moisture, reason = P.visibleMoisture(input)
     if not moisture and state.ground_rain_active then
         moisture, reason = true, "precipitation"
     elseif not moisture and state.ground_snow_active then
         moisture, reason = true, "snow"
+    elseif not moisture and state.ground_hail_active then
+        moisture, reason = true, "hail"
     end
     if moisture then
         state.moisture_clear_since = nil
@@ -440,17 +446,37 @@ local function currentCloudCorridorSupportsEngineOn(lookahead, minimumDuration)
     return qualifyingCloudCorridor(lookahead, minimumDuration, true)
 end
 
+local function retainIcingForecast(state, system, lookahead)
+    if not lookahead or not lookahead.valid then return end
+    local key = system .. "_forecast_until"
+    for _, corridor in ipairs(lookahead.corridors or { lookahead }) do
+        local entry, exit = finiteNumber(corridor.entry_sec), finiteNumber(corridor.exit_sec)
+        if entry and entry >= 0 and entry <= P.LOOKAHEAD_HORIZON_SEC and exit and exit > entry
+            and (finiteNumber(corridor.qualifying_duration_sec) or 0) >= P.LOOKAHEAD_MIN_CORRIDOR_SEC then
+            -- Anchor to the sampled profile, never extend a deadline from a cached/failed forecast.
+            local untilTime = state.lookahead_updated_at + math.min(exit, P.LOOKAHEAD_HORIZON_SEC)
+            state[key] = math.max(state[key] or 0, untilTime)
+        end
+    end
+end
+
 local function resolveEngineDemand(
     state, input, now, tat, displayedTat, warmStable, coldSatStable, moisture, moistureReason, lookahead)
-    if not tat or not displayedTat then return state.engine_demand, state.engine_reason end
+    if not tat or not displayedTat then
+        state.engine_clear_since = nil
+        state.engine_eligible_since = nil
+        return state.engine_demand, state.engine_reason
+    end
     local actualIcingEvidence = hasActualIcingEvidence(input)
     if warmStable then
+        state.engine_forecast_until = nil
         state.engine_eligible_since = nil
         state.engine_clear_since = nil
         state.temperature_rearm_pending = moisture == true or state.moisture_active == true
         return false, input.airborne == false and "oat-above-10" or "tat-above-10"
     end
     if coldSatStable then
+        state.engine_forecast_until = nil
         state.engine_eligible_since = nil
         state.engine_clear_since = nil
         state.temperature_rearm_pending = moisture == true or state.moisture_active == true
@@ -516,17 +542,14 @@ local function resolveEngineDemand(
     if state.moisture_active == false then
         if state.engine_demand == true then
             if state.engine_clear_since == nil then state.engine_clear_since = now end
-            local delay = P.ENGINE_CLEAR_STABLE_SEC
-            -- A missing forecast can extend this dry interval, never restart its clock.
-            if input.airborne and not lookahead.valid and state.last_valid_forecast_at
-                and state.last_valid_forecast_at >= state.engine_clear_since - P.LOOKAHEAD_LOSS_GRACE_SEC then
-                delay = delay + P.LOOKAHEAD_LOSS_GRACE_SEC
-            end
-            if elapsed(now, state.engine_clear_since) < delay then
+            local delay = input.airborne and P.ENGINE_AIRBORNE_CLEAR_STABLE_SEC or P.ENGINE_CLEAR_STABLE_SEC
+            if elapsed(now, state.engine_clear_since) < delay
+                or (input.airborne and state.engine_forecast_until and now < state.engine_forecast_until) then
                 return true, state.engine_reason
             end
         end
         state.engine_clear_since = nil
+        state.engine_forecast_until = nil
         state.temperature_rearm_pending = false
         return false, "icing-conditions-clear"
     end
@@ -542,14 +565,17 @@ local function resolveWingDemand(state, input, now, tat, moisture, lookahead)
     local pressureAltitude = finiteNumber(input.pressure_altitude_ft)
     local heightAgl = finiteNumber(input.height_agl_ft)
     if pressureAltitude and pressureAltitude >= P.HIGH_WING_ANTI_ICE_ALTITUDE_FT then
+        state.wing_forecast_until = nil
         state.wing_clear_since = nil
         return false, "altitude-above-fl350"
     end
     if tat and tat > P.MAX_TAT_C then
+        state.wing_forecast_until = nil
         state.wing_clear_since = nil
         return false, "tat-above-10"
     end
     if heightAgl and heightAgl < P.MIN_WING_ANTI_ICE_AGL_FT then
+        state.wing_forecast_until = nil
         state.wing_clear_since = nil
         return false, "below-400-feet-agl"
     end
@@ -559,16 +585,19 @@ local function resolveWingDemand(state, input, now, tat, moisture, lookahead)
     end
     -- Removed ice can mean protection is working, not that icing has ended.
     if state.wing_demand == true then
-        if moisture or qualifyingCloudCorridor(lookahead, P.LOOKAHEAD_MIN_CORRIDOR_SEC, false) then
+        if moisture or qualifyingCloudCorridor(
+            lookahead, P.LOOKAHEAD_MIN_CORRIDOR_SEC, false, P.LOOKAHEAD_HORIZON_SEC) then
             state.wing_clear_since = nil
         elseif state.wing_clear_since == nil then
             state.wing_clear_since = now
         end
         if state.wing_clear_since == nil
-            or elapsed(now, state.wing_clear_since) < P.WING_CLEAR_STABLE_SEC then
+            or elapsed(now, state.wing_clear_since) < P.WING_CLEAR_STABLE_SEC
+            or (state.wing_forecast_until and now < state.wing_forecast_until) then
             return true, state.wing_reason
         end
         state.wing_clear_since = nil
+        state.wing_forecast_until = nil
         return false, "wing-anti-ice-clear"
     end
     state.wing_clear_since = nil
@@ -597,22 +626,33 @@ function P.update(state, input)
     if state.last_now and now < state.last_now then
         state = P.newState()
     end
+    local previousEngine, previousEngineReason = state.engine_demand, state.engine_reason
+    local previousWing, previousWingReason = state.wing_demand, state.wing_reason
+    local landed = state.airborne == true and not airborne
+    if not state.context_active then
+        -- A reload must not interpret successfully removed ice as proof that protection is unnecessary.
+        if input.engine_switches_on == true then state.engine_demand = true end
+        if airborne and input.wing_switch_on == true then state.wing_demand = true end
+    end
+    if state.airborne ~= airborne then
+        state.engine_clear_since = nil
+        state.engine_forecast_until, state.wing_forecast_until = nil, nil
+    end
     state.context_active = true
     state.last_now = now
 
-    local previousWing = state.wing_demand
-    local previousWingReason = state.wing_reason
     local moisture, moistureReason = updateMoistureState(state, input, now)
     local maxIce = maxFinite(input.frame_ice_left, input.frame_ice_right)
     if airborne then
+        state.wing_landing_release = nil
         maxIce = updateStructuralState(state, input, now)
     else
-        -- Ground engine protection must not activate airborne Wing logic.
+        -- Finish an airborne Wing OFF deferred during landing, never manage a fresh ground selection.
+        if landed and previousWing ~= nil and input.wing_switch_on == true then state.wing_landing_release = true end
+        if input.wing_switch_on ~= true then state.wing_landing_release = nil end
         state.structural_since = nil
         state.structural_clear_since = nil
         state.structural_active = nil
-        state.wing_demand = nil
-        state.wing_reason = nil
         state.wing_clear_since = nil
     end
     local tat, displayedTat, warmStable, coldSatStable = updateTemperatureTimers(state, input, now)
@@ -624,11 +664,6 @@ function P.update(state, input)
     end
     state.airborne = airborne
     local lookahead = state.lookahead
-    if not airborne then state.last_valid_forecast_at = nil
-    elseif lookahead.valid then state.last_valid_forecast_at = now end
-
-    local previousEngine = state.engine_demand
-    local previousEngineReason = state.engine_reason
     local engineDemand, engineReason = resolveEngineDemand(
         state, input, now, tat, displayedTat, warmStable, coldSatStable,
         moisture, moistureReason, lookahead)
@@ -646,11 +681,17 @@ function P.update(state, input)
     if airborne then
         wingDemand, wingReason = resolveWingDemand(
             state, input, now, tat, moisture, lookahead)
+    elseif state.wing_landing_release then
+        wingDemand, wingReason = false, "on-ground"
     end
     state.engine_demand = engineDemand
     state.engine_reason = engineReason
     state.wing_demand = wingDemand
     state.wing_reason = wingReason
+    if airborne then
+        if engineDemand == true then retainIcingForecast(state, "engine", lookahead) end
+        if wingDemand == true then retainIcingForecast(state, "wing", lookahead) end
+    end
 
     local wingInhibited = wingReason == "altitude-above-fl350"
         or wingReason == "tat-above-10"
@@ -661,8 +702,8 @@ function P.update(state, input)
         engine_demand = engineDemand,
         engine_reason = engineReason,
         defer_engine_off_advice = state.warm_off_advice_until ~= nil and now < state.warm_off_advice_until,
-        wing_reset = not airborne and previousWing ~= nil,
-        wing_changed = airborne and (previousWing ~= wingDemand or previousWingReason ~= wingReason),
+        wing_reset = landed and previousWing ~= nil,
+        wing_changed = previousWing ~= wingDemand or previousWingReason ~= wingReason,
         wing_demand = wingDemand,
         wing_reason = wingReason,
         moisture_active = state.moisture_active,

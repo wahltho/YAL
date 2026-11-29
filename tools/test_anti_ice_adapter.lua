@@ -41,7 +41,10 @@ require("conditional_advice").attach(yal, def, helpers)
 local antiIceCallbacks = {
     queue = yal.queueAntiIceAdvice,
     clear = yal.clearAntiIceSpeech,
-    reset = yal.resetAntiIceAdviceState
+    reset = yal.resetAntiIceAdviceState,
+    entry = yal.commandtableentry,
+    clearQueued = yal.clearYalQueuedSpeech,
+    ice = yal.iceprotection
 }
 
 local names = {
@@ -57,6 +60,7 @@ local names = {
     frameice = "iceleft", frameice2 = "iceright", icedelta = "icedelta",
     tatdegc = "tat", satdegc = "sat", verticalspeed = "vvi",
     pressurealtitudeft = "pressurealt", eng1n1percent = "n1left", eng2n1percent = "n1right",
+    groundspeed = "gs",
     eng1heatpos = "eng1",
     eng2heatpos = "eng2", wingheatpos = "wing"
 }
@@ -72,6 +76,7 @@ refs.tat = 5
 refs.sat = -5
 refs.agl = 5200
 refs.pressurealt = 5200
+refs.gs = 0
 refs.precipitation = 0
 refs.snow = 0
 refs.hail = 0
@@ -238,12 +243,13 @@ for _, adviceMode in ipairs({ false, true }) do
     assert(yal.antiIceRuntime.wing_demand == true and wingOffSpeechCount() == 0,
         "actual adapter lookahead bridges the gap before another icing layer")
     refs.coverage1 = 0
+    local releaseAt = math.max(302 + yal.antiIceLogic.WING_CLEAR_STABLE_SEC, yal.antiIceRuntime.wing_forecast_until)
     tick(302)
-    tick(421)
+    tick(releaseAt - 1)
     assert(yal.antiIceRuntime.wing_demand == true and wingOffSpeechCount() == 0,
         "adapter holds Wing ON for the full 120-second clear interval")
     queued["advice:anti_ice:wing:on"] = "obsolete wing ON"
-    tick(422)
+    tick(releaseAt)
     assert(yal.antiIceRuntime.wing_demand == false and wingOffSpeechCount() == 1,
         "adapter publishes one normal Wing OFF only after the clear interval")
     assert(queued["advice:anti_ice:wing:on"] == nil and queued["status:anti_ice:wing:on"] == nil,
@@ -256,6 +262,9 @@ for _, adviceMode in ipairs({ false, true }) do
         assert(wingCommandCount() == 2 and refs.wing == def.OFF,
             "auto mode executes exactly one Wing ON and one final Wing OFF")
     end
+    tick(releaseAt + 60)
+    tick(releaseAt + 120)
+    assert(wingOffSpeechCount() == 1, "routine Wing OFF is one reminder per episode")
 end
 
 for _, adviceMode in ipairs({ false, true }) do
@@ -316,7 +325,7 @@ for _, adviceMode in ipairs({ false, true }) do
         "takeoff keeps the established engine demand without a duplicate instruction")
 
     refs.airground, refs.agl = def.ON, 0
-    yal.flightstate = def.FLIGHTSTATEAFTERLANDING
+    yal.flightstate = def.FLIGHTSTATETAXITOGATE
     tick(100)
     assert(yal.antiIceRuntime.engine_demand == true,
         "actual landing does not discard required engine protection")
@@ -353,7 +362,7 @@ for _, adviceMode in ipairs({ false, true }) do
     yal.antiIceLastWingCommandAt = nil
     yal.configvalues[def.CONFIGAUTOFUNCTIONS] = adviceMode and def.OFF or def.ON
     yal.configvalues[def.CONFIGVOICEADVICEONLY] = adviceMode and def.ON or def.OFF
-    yal.flightstate = def.FLIGHTSTATEAFTERLANDING
+    yal.flightstate = def.FLIGHTSTATETAXITOGATE
     refs.airground = def.ON
     refs.n1left, refs.n1right = 20, 20
     refs.eng1, refs.eng2, refs.wing = def.OFF, def.OFF, def.OFF
@@ -452,6 +461,7 @@ assert(yal.ongoingcoretaskindex == 5 and #commands == 0 and next(queued) == nil,
 -- A dry release is one report per episode, not one per minute or switch movement.
 commands, queued, history = {}, {}, {}
 yal.antiIceRuntime, yal.antiIceWeatherProfileAt = nil, nil
+yal.antiIceFinalQuiet = false
 yal.antiIceAdviceState = { engine = {}, wing = {} }
 yal.flightstate = def.FLIGHTSTATEAPPROACH
 yal.configvalues[def.CONFIGVOICEADVICEONLY] = def.ON
@@ -462,53 +472,63 @@ refs.tat, refs.sat, refs.vvi = 5, 3, -600
 refs.coverage1, refs.snow, refs.precipitation, refs.iceright = 0, 0, 0, 0
 tick(0)
 tick(30)
-tick(90)
+tick(210)
 refs.eng1, refs.eng2 = def.OFF, def.OFF
-tick(91)
+tick(211)
 refs.eng1, refs.eng2 = def.ON, def.ON
-tick(151)
+tick(271)
 assert(#history == 1 and history[1].text == "Icing conditions clear. Set engine anti ice off.")
 refs.precipitation = 0.2
-tick(152)
-tick(167)
+tick(272)
+tick(287)
 refs.precipitation = 0
-tick(168)
-tick(198)
-tick(228)
+tick(288)
+tick(318)
+tick(498)
 assert(#history == 2, "a genuine new icing episode re-arms the clear advice")
 refs.tat = 15
-tick(230)
-tick(236)
-tick(300)
+tick(500)
+tick(506)
+tick(570)
 assert(#history == 4 and history[4].text == "T A T above 10 degrees. Set engine anti ice off.",
     "temperature OFF advice retains its repeat cadence")
 
 local pending = yal.conditionalSpeech.records["advice:anti_ice:engine"]
 refs.agl = 1000
 assert(not yal.conditionalSpeech:valid(pending), "queued advice invalid before the next weather tick")
-tick(301)
+tick(571)
 assert(next(queued) == nil, "entering quiet final removes pending speech")
 refs.agl = 1050
-tick(361)
+tick(631)
 assert(#history == 4, "RA fluctuations cannot unmute approach")
 refs.airground, refs.agl = def.ON, 0
+refs.gs = 100
 refs.sat = 12
-tick(362)
-tick(422)
+tick(632)
+tick(692)
 assert(#history == 4, "no touchdown replay of unanswered final advice")
 
--- Auto keeps switching on final, but neither routine status nor inhibit speech may distract.
+-- Auto also defers switch actions during final/touchdown, then uses the current rollout demand.
 yal.configvalues[def.CONFIGVOICEADVICEONLY] = def.OFF
 yal.configvalues[def.CONFIGAUTOFUNCTIONS] = def.ON
 refs.airground, refs.agl = def.OFF, 300
 refs.iceright, refs.wing = 0.02, def.ON
-tick(425)
-tick(431)
-assert(refs.eng1 == def.OFF and refs.eng2 == def.OFF and refs.wing == def.OFF
-    and #history == 4, "quiet speech does not inhibit automatic commands")
+tick(695)
+tick(701)
+assert(refs.eng1 == def.ON and refs.eng2 == def.ON and refs.wing == def.ON
+    and #history == 4, "final inhibits routine automatic commands as well as speech")
+refs.airground, refs.agl, refs.gs = def.ON, 0, 100
+tick(702)
+assert(#commands == 0 and #history == 4, "touchdown/high-speed rollout remains quiet and does not move switches")
+refs.gs = 44
+tick(703)
+assert(refs.eng1 == def.OFF and refs.eng2 == def.OFF and refs.wing == def.OFF and #commands == 3,
+    "low-speed rollout resumes automatic actions from current ground demand")
+refs.airground, refs.agl = def.OFF, 300
 refs.phase = def.FMSFLIGHTPHASE_GO_AROUND
-tick(432)
+tick(704)
 assert(not yal.isAntiIceSpeechQuiet(), "actual go-around immediately releases final-only speech inhibition")
+tick(710)
 assert(queued["caution:anti_ice:wing:inhibited"], "go-around evaluates current icing instead of replaying final advice")
 -- CYVR: wet climb through a transient warm TAT, without delaying switch commands.
 for _, scenario in ipairs({ "recovers", "stays warm", "forecast lost", "no forecast", "descent", "auto" }) do
@@ -560,5 +580,227 @@ for _, scenario in ipairs({ "recovers", "stays warm", "forecast lost", "no forec
         end
         assert(#commands == 0, "advice mode never switches engines")
     end
+end
+-- Replay ENZV-ENHF profile revisions through the real adapter and command table.
+yal.commandtableentry, yal.clearYalQueuedSpeech = antiIceCallbacks.entry, antiIceCallbacks.clearQueued
+yal.iceprotection = antiIceCallbacks.ice
+local sinkMode, sent, cancelled = "legacy", {}, {}
+helpers.conditionalSpeakStringMode = function() return sinkMode end
+helpers.speakConditional = function(text, _, key)
+    sent[#sent + 1] = { text = text, key = key }
+    return true
+end
+helpers.clearSpeakStringSink = function(key, scope)
+    cancelled[#cancelled + 1] = { key = key, scope = scope }
+    return true
+end
+
+local function resetReplay(adviceMode, mode)
+    sinkMode, commands, sent, cancelled = mode, {}, {}, {}
+    yal.commandtable = {}
+    require("conditional_speech").attach(yal, def, helpers)
+    yal.antiIceRuntime, yal.antiIceWeatherProfileAt, yal.antiIceMode = nil, nil, nil
+    yal.antiIceFinalQuiet = false
+    yal.antiIceAdviceState = { engine = {}, wing = {} }
+    yal.antiIceLastEngineCommandAt, yal.antiIceLastWingCommandAt = nil, nil
+    yal.antiIceWingInhibitWarnedReason = nil
+    yal.flightstate = def.FLIGHTSTATEAPPROACH
+    yal.configvalues[def.CONFIGAUTOANTIICE] = def.ON
+    yal.configvalues[def.CONFIGAUTOFUNCTIONS] = adviceMode and def.OFF or def.ON
+    yal.configvalues[def.CONFIGVOICEADVICEONLY] = adviceMode and def.ON or def.OFF
+    refs.airground, refs.phase = def.OFF, def.FMSFLIGHTPHASE_DESCENT
+    refs.n1left, refs.n1right, refs.eng1, refs.eng2, refs.wing = 20, 20, 0, 0, 0
+    refs.precipitation, refs.snow, refs.hail, refs.iceleft, refs.iceright, refs.icedelta = 0, 0, 0, 0, 0, -0.0001
+    refs.visibility, refs.agl, refs.pressurealt = 11.57, 31175, 31500
+    refs.coverage1, refs.coverage2, refs.coverage3 = 0.69, 0.67, 0.06
+    refs.base1, refs.base2, refs.base3 = 205, 3717, 6430
+    refs.top1, refs.top2, refs.top3 = 2409, 7432, 8394
+    refs.elevation, refs.vvi, refs.tat, refs.sat = 9580, -4233, -28.3, -56.3
+    for i = 1, 13 do
+        yal.antiIceTemperatureAltitudeRefs[i] = "alt" .. i
+        yal.antiIceTemperatureAloftRefs[i] = "temp" .. i
+        refs["alt" .. i], refs["temp" .. i] = (i - 1) * 1000, 15 - (i - 1) * 6.5
+    end
+end
+
+local function pendingKey(key)
+    for _, entry in ipairs(yal.commandtable) do
+        if entry[3] == key then return entry end
+    end
+end
+
+for _, mode in ipairs({ "legacy", "managed" }) do
+    for _, adviceMode in ipairs({ false, true }) do
+        resetReplay(adviceMode, mode)
+        refs.coverage2 = 0
+        tick(-30)
+        refs.coverage2 = 0.67
+        tick(0)
+        tick(15)
+        local forecast = yal.antiIceRuntime.lookahead
+        assert(forecast.entry_sec == 100 and math.abs(forecast.exit_sec - 270) <= 5,
+            "recorded geometry reproduces forecast-only ON: " .. tostring(forecast.entry_sec) .. "/" .. tostring(forecast.exit_sec))
+        assert(yal.antiIceRuntime.engine_demand and yal.antiIceRuntime.moisture_active == false)
+        local onRecord = yal.conditionalSpeech.records["advice:anti_ice:engine"]
+        if adviceMode then
+            assert(onRecord and pendingKey(onRecord.key), "real command table contains the ON advice")
+            assert(yal.conditionalSpeech:dispatch(onRecord, pendingKey(onRecord.key)[2]))
+            refs.eng1, refs.eng2 = def.ON, def.ON
+            tick(16)
+            assert(not pendingKey(onRecord.key) and not yal.conditionalSpeech:valid(onRecord),
+                "pilot response removes local and managed external ON advice")
+            if mode == "managed" then
+                local found = false
+                for _, item in ipairs(cancelled) do
+                    if item.key == onRecord.key and item.scope == 1 then found = true end
+                end
+                assert(found, "managed cancellation is targeted, never source-wide")
+            end
+        else
+            assert(#commands == 2 and refs.eng1 == def.ON and refs.eng2 == def.ON)
+        end
+
+        -- 09:40:34: valid but empty, not a missing-data case.
+        refs.elevation, refs.vvi, refs.tat, refs.sat = 8400, -3145, -25.7, -53.7
+        refs.coverage1, refs.coverage2, refs.coverage3 = 0.73, 0.30, 0
+        refs.base1, refs.base2, refs.base3 = 227, 4130, 7315
+        refs.top1, refs.top2, refs.top3 = 2497, 8012, 8534
+        for t = 17, 95 do
+            tick(t)
+            assert(yal.antiIceRuntime.lookahead.valid and not yal.antiIceRuntime.lookahead.entry_sec)
+            assert(yal.antiIceRuntime.engine_demand, "valid-empty revision cannot cause the logged premature OFF")
+        end
+        -- 09:40:52: current corridor returns; 09:40:58: coverage drops again.
+        refs.elevation, refs.vvi, refs.coverage2 = 8080, -2307, 0.67
+        refs.base2, refs.top2 = 4244, 8149
+        tick(96)
+        assert(yal.antiIceRuntime.lookahead.entry_sec == 0)
+        refs.elevation, refs.vvi, refs.coverage2 = 8025, -1821, 0.37
+        tick(102)
+        refs.elevation, refs.vvi, refs.coverage2 = 7650, -3214, 0.63
+        refs.base2, refs.top2 = 4193, 8081
+        tick(120)
+        assert(yal.antiIceRuntime.engine_demand and #commands == (adviceMode and 0 or 2),
+            "returning corridor keeps one continuous episode, not ON/OFF/ON")
+        for _, entry in ipairs(yal.commandtable) do
+            assert(not entry[2]:find("anti ice off", 1, true) and not entry[2]:find("Anti Ice Off", 1, true))
+        end
+
+        local acceptedUntil = yal.antiIceRuntime.engine_forecast_until
+        refs.coverage1, refs.coverage2, refs.coverage3, refs.vvi = 0, 0, 0, 0
+        tick(121)
+        tick(151)
+        local releaseAt = math.max(151 + yal.antiIceLogic.ENGINE_AIRBORNE_CLEAR_STABLE_SEC, acceptedUntil)
+        tick(releaseAt - 1)
+        assert(yal.antiIceRuntime.engine_demand, "hold/level-off does not erase the accepted corridor")
+        tick(releaseAt)
+        assert(yal.antiIceRuntime.engine_demand == false, "stable dry hold eventually releases protection")
+        if adviceMode then
+            local off = pendingKey("advice:anti_ice:engine")
+            assert(off and off[2] == "Icing conditions clear. Set engine anti ice off.")
+            assert(not yal.conditionalSpeech:dispatch(onRecord, "obsolete ON"), "withdrawn generation cannot replay")
+            assert(yal.conditionalSpeech:dispatch(off.conditional, off[2]))
+            local sentCount = #sent
+            tick(releaseAt + 60)
+            assert(#sent == sentCount and not pendingKey(off[3]), "routine OFF is not repeated after dispatch")
+        else
+            assert(#commands == 4 and refs.eng1 == def.OFF and refs.eng2 == def.OFF)
+        end
+    end
+end
+
+-- Upstream: no port API or usable optional vertical profile is required for actual icing.
+resetReplay(true, "legacy")
+yal.antiIceTemperatureAltitudeRefs, yal.antiIceTemperatureAloftRefs = {}, {}
+refs.precipitation, refs.tat, refs.sat = 0.02, 5, -5
+tick(0)
+tick(15)
+assert(yal.antiIceRuntime.engine_demand and not yal.antiIceRuntime.lookahead.valid)
+local adviceRecord = yal.conditionalSpeech.records["advice:anti_ice:engine"]
+assert(adviceRecord and pendingKey(adviceRecord.key))
+yal.configvalues[def.CONFIGVOICEADVICEONLY], yal.configvalues[def.CONFIGAUTOFUNCTIONS] = def.OFF, def.ON
+assert(not yal.conditionalSpeech:valid(adviceRecord), "mode change invalidates advice before weather tick")
+tick(16)
+assert(#commands == 2 and refs.eng1 == def.ON and refs.eng2 == def.ON and not pendingKey(adviceRecord.key),
+    "Advice-to-Auto transfers ownership without stale advice")
+yal.configvalues[def.CONFIGVOICEADVICEONLY], yal.configvalues[def.CONFIGAUTOFUNCTIONS] = def.ON, def.OFF
+refs.eng1, refs.eng2 = def.OFF, def.OFF
+tick(17)
+assert(not pendingKey("status:anti_ice:engine:on") and pendingKey(adviceRecord.key),
+    "Auto-to-Advice clears old status and uses the same demand without moving switches")
+refs.precipitation, refs.hail = 0, 0.02
+tick(18)
+assert(yal.conditionalSpeech:valid(yal.conditionalSpeech.records[adviceRecord.key]),
+    "same ON instruction stays valid when its moisture source changes")
+yal.configvalues[def.CONFIGAUTOANTIICE] = def.OFF
+tick(19)
+assert(not next(yal.conditionalSpeech.records) and #yal.commandtable == 0 and #commands == 2,
+    "disable cancels pending advice and status without a switch action")
+
+-- Final, touchdown and fast rollout share one gate for Auto and Advice, including a bounce.
+for _, adviceMode in ipairs({ false, true }) do
+    resetReplay(adviceMode, "managed")
+    refs.tat, refs.sat, refs.precipitation, refs.iceleft = 5, -5, 0.02, 0.02
+    refs.eng1, refs.eng2, refs.wing, refs.agl = def.ON, def.ON, def.ON, 2000
+    tick(0)
+    refs.agl, refs.tat = 800, 15
+    tick(1)
+    tick(7)
+    assert(not yal.antiIceRuntime.engine_demand and not yal.antiIceRuntime.wing_demand)
+    assert(#commands == 0 and #yal.commandtable == 0, "Short Final defers both actions and speech")
+    refs.airground, refs.gs, refs.sat, refs.agl = def.ON, 140, 15, 0
+    tick(8)
+    refs.airground, refs.agl = def.OFF, 50
+    tick(9)
+    assert(yal.isAntiIceSpeechQuiet(), "a touchdown bounce cannot unmute anti-ice")
+    refs.airground, refs.gs, refs.agl = def.ON, 80, 0
+    tick(10)
+    refs.gs = 45
+    tick(11)
+    assert(#commands == 0 and #yal.commandtable == 0, "high-speed rollout and the 45-knot boundary remain quiet")
+    refs.gs = 44
+    tick(12)
+    if adviceMode then
+        assert(#commands == 0 and pendingKey("advice:anti_ice:engine")
+            and pendingKey("advice:anti_ice:wing")[2] == "Set wing anti ice off.",
+            "rollout advises the current engine/wing state without executing it")
+    else
+        assert(#commands == 3 and refs.eng1 == def.OFF and refs.eng2 == def.OFF and refs.wing == def.OFF,
+            "rollout completes the deferred OFF exactly once per switch")
+    end
+    refs.eng1, refs.eng2, refs.wing = def.OFF, def.OFF, def.OFF
+    tick(13)
+    assert(not pendingKey("advice:anti_ice:engine") and not pendingKey("advice:anti_ice:wing"),
+        "satisfied rollout advice cannot linger; Auto readbacks retain their existing one-off semantics")
+    refs.wing = def.ON
+    tick(14)
+    assert(yal.antiIceRuntime.wing_demand == nil and refs.wing == def.ON,
+        "a later manual ground Wing selection is not a deferred landing action")
+end
+
+-- Both real shutdown steps defer to the active ground owner, never a conflicting dry METAR.
+_G.yal = yal
+helpers.formatcgvalue = tostring
+local legacyWet = false
+helpers.isGroundIcingCondition = function() return legacyWet end
+assert(require("proceduredata").fillProcedureTable())
+yal.desmetar = { decodedmetar = {} }
+refs.airground, refs.n1left, refs.n1right, refs.sat, refs.tat = def.ON, 20, 20, 5, 5
+yal.configvalues[def.CONFIGAUTOANTIICE] = def.ON
+yal.antiIceRuntime = { context_active = true, airborne = false, engine_demand = true }
+for _, id in ipairs({ def.TURNAROUNDENGINESHUTDOWNPROCEDURE, def.FINALENGINESHUTDOWNPROCEDURE }) do
+    local step = yal.proceduretable[id].steps.ice_off
+    assert(step.skipIf(), "shutdown cannot order OFF against active ground protection")
+    yal.antiIceRuntime.engine_demand = nil
+    assert(step.skipIf(), "pending confirmation is not proof of dry ground")
+    yal.antiIceRuntime.engine_demand = false
+    assert(not step.skipIf(), "confirmed clear ground allows shutdown OFF")
+    yal.configvalues[def.CONFIGAUTOANTIICE] = def.OFF
+    legacyWet = true
+    assert(step.skipIf(), "inactive owner preserves the legacy METAR icing guard")
+    legacyWet = false
+    assert(not step.skipIf(), "inactive dry legacy guard allows normal shutdown")
+    yal.configvalues[def.CONFIGAUTOANTIICE] = def.ON
+    yal.antiIceRuntime.engine_demand = true
 end
 print("test_anti_ice_adapter: all checks passed")

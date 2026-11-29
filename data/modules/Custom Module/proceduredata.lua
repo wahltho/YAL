@@ -6095,7 +6095,7 @@ function M.fillProcedureTable()
                     skipIf = function()
                         local wx = P.desmetar.decodedmetar
                         local tat_c = P.tatdegc and get(P.tatdegc) or nil
-                        return helpers.isGroundIcingCondition(wx, tat_c)
+                        return P.shouldKeepGroundAntiIceOn(wx, tat_c)
                     end,
                     check = function()
                         return (get(P.eng1heatpos) == def.OFF)
@@ -6255,7 +6255,7 @@ function M.fillProcedureTable()
                     skipIf = function()
                         local wx = P.desmetar.decodedmetar
                         local tat_c = P.tatdegc and get(P.tatdegc) or nil
-                        return helpers.isGroundIcingCondition(wx, tat_c)
+                        return P.shouldKeepGroundAntiIceOn(wx, tat_c)
                     end,
                     check = function()
                         return (get(P.eng1heatpos) == def.OFF)
