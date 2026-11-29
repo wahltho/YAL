@@ -6582,6 +6582,10 @@ function M.fillProcedureTable()
                         if approachStatus == "mod_pending" then
                             return 'find_navdata'
                         end
+                        if approachStatus == "scat_invalid" then
+                            resetSetIlsResolutionState(loop)
+                            return 'announce_scat_unavailable'
+                        end
                         if approachStatus == "accepted" then
                             resetSetIlsResolutionState(loop)
                             loop.approachRefAccepted = true

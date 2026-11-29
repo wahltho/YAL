@@ -161,6 +161,15 @@ local function cleanText(value)
     return string.upper(text)
 end
 
+local function approachRefText(value)
+    -- Protocol tokens include meaningful '-' and '_' (SCAT-I, J22-Z, LOC_GS).
+    local text = stripNulls(value)
+    local first, last = 1, #text
+    while first <= last and string.byte(text, first) <= 32 do first = first + 1 end
+    while last >= first and string.byte(text, last) <= 32 do last = last - 1 end
+    return string.upper(string.sub(text, first, last))
+end
+
 local function upperText(value)
     return string.upper(tostring(value or ""))
 end
@@ -344,7 +353,7 @@ local function approachRefBindings()
 end
 
 local function approachRefNavType(snapshot)
-    local kind = cleanText(snapshot and snapshot.resolved_nav_kind or "")
+    local kind = approachRefText(snapshot and snapshot.resolved_nav_kind or "")
     if kind == "ILS" then return def.NAVTYPEILS end
     if kind == "IGS" then return def.NAVTYPEIGS end
     if kind == "LOC" or kind == "LOC_GS" then return def.NAVTYPELOC end
@@ -353,7 +362,7 @@ local function approachRefNavType(snapshot)
     if kind == "LPV" then return def.NAVTYPELPV end
     if kind == "LP" then return def.NAVTYPERNAV end
 
-    local procedureType = cleanText(snapshot and snapshot.procedure_type or "")
+    local procedureType = approachRefText(snapshot and snapshot.procedure_type or "")
     if procedureType == "ILS" then return def.NAVTYPEILS end
     if procedureType == "LOC" then return def.NAVTYPELOC end
     if procedureType == "LDA" then return def.NAVTYPELDA end
@@ -365,7 +374,7 @@ end
 
 local function isApproachRefV2CourseOnlyType(snapshot)
     local version = tonumber(snapshot and snapshot.api_version) or 0
-    local procedureType = cleanText(snapshot and snapshot.procedure_type or "")
+    local procedureType = approachRefText(snapshot and snapshot.procedure_type or "")
     return version >= 2 and APPROACH_REF_V2_COURSE_ONLY_TYPES[procedureType] == true
 end
 
@@ -390,23 +399,23 @@ local function readApproachRefSnapshot(refs)
                 selected = boolValue(number("selected")),
                 nav_valid = boolValue(number("nav_valid")),
                 course_valid = boolValue(number("course_valid")),
-                procedure_id = cleanText(readString(refs.procedure_id)),
-                procedure_type = cleanText(readString(refs.procedure_type)),
-                resolved_nav_kind = cleanText(readString(refs.resolved_nav_kind)),
-                airport = cleanText(readString(refs.airport)),
-                runway = cleanText(readString(refs.runway)),
-                nav_ident = cleanText(readString(refs.nav_ident)),
+                procedure_id = approachRefText(readString(refs.procedure_id)),
+                procedure_type = approachRefText(readString(refs.procedure_type)),
+                resolved_nav_kind = approachRefText(readString(refs.resolved_nav_kind)),
+                airport = approachRefText(readString(refs.airport)),
+                runway = approachRefText(readString(refs.runway)),
+                nav_ident = approachRefText(readString(refs.nav_ident)),
                 frequency_raw = number("frequency_raw"),
                 frequency_mhz = number("frequency_mhz"),
                 channel = number("channel"),
                 course_deg = number("course_deg"),
-                course_reference = cleanText(readString(refs.course_reference)),
+                course_reference = approachRefText(readString(refs.course_reference)),
                 has_dme = boolValue(number("has_dme")),
-                dme_ident = cleanText(readString(refs.dme_ident)),
+                dme_ident = approachRefText(readString(refs.dme_ident)),
                 dme_frequency_raw = number("dme_frequency_raw"),
                 support_nav_valid = boolValue(number("support_nav_valid")),
-                support_nav_ident = cleanText(readString(refs.support_nav_ident)),
-                support_nav_kind = cleanText(readString(refs.support_nav_kind)),
+                support_nav_ident = approachRefText(readString(refs.support_nav_ident)),
+                support_nav_kind = approachRefText(readString(refs.support_nav_kind)),
                 support_nav_role = string.lower(tostring(readString(refs.support_nav_role) or "")):gsub("%s+", ""),
                 support_nav_frequency_raw = number("support_nav_frequency_raw")
             }
@@ -430,7 +439,7 @@ local function readApproachRefSnapshot(refs)
             if snapshot.scat_fields_available then
                 snapshot.scat_selected = boolValue(number("scat_selected"))
                 snapshot.scat_available = boolValue(number("scat_available"))
-                snapshot.scat_ident = cleanText(readString(refs.scat_ident))
+                snapshot.scat_ident = approachRefText(readString(refs.scat_ident))
                 snapshot.scat_channel = number("scat_channel")
                 snapshot.scat_course_mag = number("scat_course_mag")
             end
@@ -574,7 +583,7 @@ end
 
 local function approachRefContextMatches(snapshot, context)
     context = context or {}
-    local selectedAppId = cleanText(context.selectedAppId or "")
+    local selectedAppId = approachRefText(context.selectedAppId or "")
     if selectedAppId == "------" then
         selectedAppId = ""
     end
@@ -2026,8 +2035,12 @@ function M.getApproachRefForContext(context)
             local valid, validationStatus = approachRefSnapshotValid(snapshot)
             if not valid then
                 lastStatus = "invalid_" .. tostring(validationStatus)
+                local scatSelected = snapshot.scat_selected or snapshot.procedure_type == "SCAT-I"
                 logOnce("approach-ref-" .. lastStatus,
-                    "Zibo Approach Ref API snapshot rejected, legacy SETILS fallback active: " .. lastStatus, false)
+                    "Zibo Approach Ref API snapshot rejected, "
+                        .. (scatSelected and "SCAT-I tuning blocked: " or "legacy SETILS fallback active: ")
+                        .. lastStatus, false)
+                if scatSelected then return nil, nil, "scat_invalid" end
                 break
             end
 
@@ -2074,6 +2087,10 @@ function M.getApproachRefForContext(context)
                 return snapshot, entry, "accepted"
             end
             lastStatus = "context_" .. tostring(contextStatus)
+            if snapshot.scat_selected or snapshot.procedure_type == "SCAT-I" then
+                logOnce("approach-ref-scat-context", "ApproachRefAdapter: SCAT-I tuning blocked: " .. lastStatus, false)
+                return nil, nil, "scat_invalid"
+            end
         else
             lastStatus = readStatus or lastStatus
         end

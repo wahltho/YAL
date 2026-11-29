@@ -288,6 +288,8 @@ In Auto mode, YAL can set the relevant frequencies, channels and courses automat
 
 The optional custom-port SCAT-I simulation is supported only when its Approach Ref API reports the selected procedure as available. This requires both the SCAT-I tablet option and valid approach data. YAL preserves the five-digit channel, including its leading zero (for example, `08870`), and Auto mode enters it through the MMR keypad and ACT/STBY on both sides. Courses come from the dedicated SCAT-I snapshot. Auto-Unicom reports established SCAT-I only after actual lateral GLS-family capture on the routed receiver, not from static availability. Upstream Zibo and older APIs retain their existing behavior.
 
+Approach Ref identifiers retain their meaningful punctuation, including `SCAT-I`, `J22-Z` and `LOC_GS`. If a recognized SCAT-I selection has invalid or mismatched API data, YAL reports it unavailable instead of substituting a different LPV or GLS approach on the same runway.
+
 Not every approach has a tunable frequency or channel. For RNAV approaches, YAL may explicitly report that no tunable approach frequency/channel exists and then announce the final approach course instead.
 
 ### Approach Course Handling

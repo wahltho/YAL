@@ -28,6 +28,12 @@ function isProperty(ref) return ref ~= nil and values[ref] ~= nil end
 local def = require("definitions")
 local realRefdata = require("refdata")
 local realHelpers = require("helpers")
+local productionHelpers = {
+    cleanstring = realHelpers.cleanstring,
+    logInfoTS = function() end,
+    logDebugTS = function() end
+}
+realRefdata.initialize({}, productionHelpers)
 
 local function findUpvalue(fn, wanted, seen)
     seen = seen or {}
@@ -153,6 +159,8 @@ assert(readReason == nil and atomicV3 ~= nil, "API v3 snapshot must be read atom
 assert(atomicV3.procedure_class_valid == true and atomicV3.rnp_ar == true
         and atomicV3.ian_eligible == false,
     "API v3 classification fields must be part of the atomic snapshot")
+assert(atomicV3.procedure_id == "R12-W",
+    "initialized production helper must not strip procedure variant punctuation")
 
 local ensbR09Z = copy(ekvgR12W)
 ensbR09Z.procedure_id = "R09-Z"
@@ -430,6 +438,37 @@ end
 local atomicScat = assert(readSnapshot(scatRefs))
 assert(atomicScat.scat_available and atomicScat.scat_channel == 8870 and validate(atomicScat),
     "dedicated SCAT fields included in same atomic snapshot")
+assert(atomicScat.procedure_type == "SCAT-I" and atomicScat.procedure_id == "J22-Z",
+    "production normalization preserves exact SCAT type and procedure identifiers")
+realRefdata.initialize({ approachRef = scatRefs }, productionHelpers)
+local context = { icao = "ENHF", runway = "22", selectedAppId = "J22-Z", requireCommitted = true }
+local liveScat, liveEntry, liveStatus = realRefdata.getApproachRefForContext(context)
+assert(liveStatus == "accepted" and liveScat.procedure_type == "SCAT-I"
+    and liveEntry.isScatI and liveEntry[def.DESTFREQ] == 8870,
+    "real initialized consumer accepts ENHF SCAT, never alternative LPV channel 97297")
+values[scatRefs.scat_channel] = 97297
+local rejectedScat, rejectedEntry, rejectedStatus = realRefdata.getApproachRefForContext(context)
+assert(rejectedStatus == "scat_invalid" and rejectedScat == nil and rejectedEntry == nil,
+    "invalid recognized SCAT blocks alternative LPV/GLS matching")
+values[scatRefs.scat_channel] = 8870
+local wrongContext = copy(context)
+wrongContext.selectedAppId = "J22-Y"
+assert(select(3, realRefdata.getApproachRefForContext(wrongContext)) ~= "accepted",
+    "same-runway SCAT variants cannot share an accepted target")
+local locRefs = copy(v3Refs)
+values[locRefs.procedure_id] = "L12-W"
+values[locRefs.procedure_type] = "LOC"
+values[locRefs.resolved_nav_kind] = "LOC_GS"
+values[locRefs.nav_valid] = 1
+values[locRefs.nav_ident] = "I-VG"
+values[locRefs.frequency_raw], values[locRefs.frequency_mhz] = 10990, 109.9
+values[locRefs.rnp_ar], values[locRefs.ian_eligible] = 0, 0
+local loc = assert(readSnapshot(locRefs))
+assert(loc.resolved_nav_kind == "LOC_GS" and loc.nav_ident == "I-VG" and validate(loc),
+    "protocol normalization also preserves LOC_GS and published NAV identifiers")
+realRefdata.initialize({}, productionHelpers)
+assert(select(3, realRefdata.getApproachRefForContext(context)) == "absent",
+    "upstream without Approach Ref keeps its legacy fallback")
 values[scatRefs.update_seq] = 3
 assert(readSnapshot(scatRefs) == nil, "odd SCAT snapshot cannot authorize an action")
 values[scatRefs.update_seq] = 2
@@ -536,6 +575,18 @@ assert(setIls.steps.find_navdata.branch(loop) == "announce_scat_unavailable", "d
 setIls.steps.announce_scat_unavailable.action(loop)
 assert(messages[1]:find("tablet option", 1, true) and setIls.steps.announce_scat_unavailable.nextStep == nil,
     "disabled SCAT explains unavailability and ends without fake frequency/course")
+
+local getFixture = procedureRefdata.getApproachRefForContext
+procedureRefdata.getApproachRefForContext = function() return nil, nil, "scat_invalid" end
+loop, messages = { apiNavdata = scatEntry, approachRefAccepted = true, _scatCaptainSequence = 2 }, {}
+assert(setIls.steps.find_navdata.branch(loop) == "announce_scat_unavailable",
+    "invalid SCAT API target must not enter legacy matching in SETILS")
+assert(loop.apiNavdata == nil and loop.approachRefAccepted == nil and loop._scatCaptainSequence == nil,
+    "invalid SCAT discards cached tuning actions before reporting unavailability")
+setIls.steps.announce_scat_unavailable.action(loop)
+assert(#messages == 1 and messages[1]:find("S C A T One", 1, true),
+    "invalid SCAT reports its own unavailable state, not a different approach")
+procedureRefdata.getApproachRefForContext = getFixture
 
 activeApproachFixture = scat
 values.lpv, values.captMode, values.captValue = 1, def.MMRVOR, 0
