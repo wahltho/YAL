@@ -134,8 +134,9 @@ Trigger: Height above the destination airfield, using indicated altitude and kno
 Actions: Landing gear, starter CONT, final landing configuration, lights and speedbrake checks.
 
 #### After Landing Procedure
-Trigger: After runway vacate.
+Trigger: On the ground below 45 knots, after runway vacate, when stopped, or when position lights are set to Steady. Selecting Steady during a faster landing rollout does not start the procedure.
 Actions: Taxi configuration, arrival taxi guidance/routing preparation, and post-landing cleanup.
+After an Abort, the procedure can start again automatically when its trigger is met or be restarted manually in Taxi to Gate. Skip and normal completion prevent further automatic starts.
 
 #### At Parking Position Procedure
 Trigger: Parking brake set near the gate/parking position.

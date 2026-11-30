@@ -5693,7 +5693,7 @@ function M.fillProcedureTable()
             loop = 1, 
             prerequisite = function() return (get(P.airgroundsensor) == def.ON) end, 
             allowedState = def.GROUNDONLY, 
-            requiredFlightstate = def.FLIGHTSTATEAPPROACH, 
+            requiredFlightstate = { def.FLIGHTSTATEAPPROACH, def.FLIGHTSTATETAXITOGATE },
             skipCondition = nil,            
             prerequisiteChecks = {
                 { check = function() return get(P.battery) == def.ON end, 

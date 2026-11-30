@@ -10915,7 +10915,10 @@ function P.autofunctions()
             P.triggerprocedure(def.BEFORETAKEOFFPROCEDURE)
         end
     
-        local triggerConditionsMet_AL = (((get(P.groundspeed) < 45) and (P.aircraftonrwy(def.ARRIVAL, 40, 20) or (helpers.roundnumber(get(P.groundspeed)) == 0))) or (get(P.positionlights) == def.POSLIGHTSSTEADY))
+        local triggerConditionsMet_AL = (get(P.groundspeed) < 45)
+            and (P.aircraftonrwy(def.ARRIVAL, 40, 20)
+                or helpers.roundnumber(get(P.groundspeed)) == 0
+                or get(P.positionlights) == def.POSLIGHTSSTEADY)
         if triggerConditionsMet_AL and currentFlightState >= def.FLIGHTSTATEAPPROACH then
             P.triggerprocedure(def.AFTERLANDINGPROCEDURE)
         end
