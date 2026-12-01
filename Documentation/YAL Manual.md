@@ -93,7 +93,7 @@ These checklists can be started at any time via the `Plugins -> Yet Another Lind
 - Engine Shutdown: Flexible procedure for turnaround or final shutdown.
 - Shutdown: Returns the aircraft to a cold-and-dark state.
 - Tests: Executes a sequence of system tests.
-- Set ILS/GLS Freq/Course: Can be run manually and is also called automatically during approach setup.
+- Set ILS/GLS Freq/Course: Can be run manually and is also called automatically during approach setup. When NAV2 is tuned to a supporting VOR or VOR/DME, YAL also checks VOR2 on both Captain and FO EFIS panels. Automatic Functions selects it; Voice Advice Only requests it without moving the switches. Pure DME/TACAN support and informational navaid announcements do not change these selectors. The other bearing selectors and ND mode remain unchanged.
 - Set Landing Flaps/VREF: Sets or verifies landing flap, VREF and autobrake targets.
 - Set Takeoff Flaps: Sets or verifies takeoff flap setting.
 
@@ -157,7 +157,7 @@ The settings window allows detailed customization of all automatic features.
 - Automatic Functions: Master switch for automatic procedures and background tasks.
 - FMC Automation: Allows YAL to automate FMC page changes and FMC data entries when a procedure supports it.
 - Voice Advice Only: YAL gives spoken guidance but does not perform cockpit actions automatically.
-- Departure NAV Setup: Optional and disabled by default. During Cockpit Init, YAL may set or advise a single unambiguous captain-side VOR/course assignment for a conventional SID. If the departure setup is not yet available, YAL checks it again during Before Taxi. RNAV/FMS/vector departures and ambiguous data remain unchanged and silent. A later departure runway or SID change can be evaluated again before Before Takeoff starts; an ordinary FMC Legs refresh does not restart the setup. Skipping Before Taxi or its NAV child suppresses another automatic run for the same departure selection.
+- Departure NAV Setup: Optional and disabled by default. During Cockpit Init, YAL may set or advise a single unambiguous captain-side VOR/course assignment for a conventional SID. After confirming the NAV1 tuning, it also sets or requests Captain EFIS VOR1; the other bearing selectors and ND mode remain unchanged. If the departure setup is not yet available, YAL checks it again during Before Taxi. RNAV/FMS/vector departures and ambiguous data remain unchanged and silent. A later departure runway or SID change can be evaluated again before Before Takeoff starts; an ordinary FMC Legs refresh does not restart the setup. Skipping Before Taxi or its NAV child suppresses another automatic run for the same departure selection.
 - Voice Advice Repeat Skip (cycles): Only repeats the same advice every Nth cycle.
 - Voice Advice Max Repeats (0/99=off): Limits identical repeated advice for one step. When the limit is reached, the step is skipped automatically.
 - Voice Advice Trim Popup: Enables the trim popup during the takeoff trim advice step.

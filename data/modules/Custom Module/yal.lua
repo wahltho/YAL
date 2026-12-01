@@ -2920,6 +2920,10 @@ function P.bindExternalDatarefs(silentMissing)
     P.efisposfopos = GP("laminar/B738/pfd/gps1_pos_fo_show")
     P.efisvorpilotpos = GP("laminar/B738/EFIS/EFIS_vor_on")
     P.efisvorfopos = GP("laminar/B738/EFIS/fo/EFIS_vor_on")
+    P.efisvor1pilotpos = GP("laminar/B738/EFIS_control/capt/vor1_off_pos")
+    P.efisvor2pilotpos = GP("laminar/B738/EFIS_control/capt/vor2_off_pos")
+    P.efisvor1fopos = GP("laminar/B738/EFIS_control/fo/vor1_off_pos")
+    P.efisvor2fopos = GP("laminar/B738/EFIS_control/fo/vor2_off_pos")
 
     P.n1setsource = GP("laminar/B738/toggle_switch/n1_set_source")
 
@@ -3681,6 +3685,25 @@ function P.getDepartureNavLoopPlan(loop)
             source = loop.departureNavSource
         }
     }
+end
+
+function P.getEfisVorSelectorPosition(side, receiver)
+    if (side ~= "capt" and side ~= "fo") or (receiver ~= 1 and receiver ~= 2) then return nil end
+    local ref = P["efisvor" .. receiver .. (side == "capt" and "pilotpos" or "fopos")]
+    return ref and tonumber(get(ref)) or nil
+end
+
+function P.isEfisVorSelected(side, receiver)
+    local position = P.getEfisVorSelectorPosition(side, receiver)
+    return position ~= nil and math.abs(position - 1) <= 0.01
+end
+
+function P.selectEfisVor(side, receiver)
+    local position = P.getEfisVorSelectorPosition(side, receiver)
+    -- One detent per procedure cycle; do not send another command during animation.
+    if position and (math.abs(position + 1) <= 0.01 or math.abs(position) <= 0.01) then
+        helpers.command_once("laminar/B738/EFIS_control/" .. side .. "/vor" .. receiver .. "_off_up")
+    end
 end
 
 function P.departureNavTuneMatches(plan)

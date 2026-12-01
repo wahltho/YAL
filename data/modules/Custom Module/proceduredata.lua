@@ -1210,10 +1210,13 @@ local function buildSetIlsPlan(loop)
             return nil
         end
         local value = dmeInfo[def.DESTDMEFREQ] ~= 0 and dmeInfo[def.DESTDMEFREQ] or dmeInfo[def.DESTFREQ]
+        local navKind = dmeInfo._supportNavKind or dmeInfo[def.DESTNAVTYPE]
         return {
             type = "dme",
             value = value,
-            ident = dmeInfo[def.DESTDMEIDENT] or dmeInfo[def.DESTNAVID] or ""
+            ident = dmeInfo[def.DESTDMEIDENT] or dmeInfo[def.DESTNAVID] or "",
+            navKind = navKind,
+            isVor = navKind == def.NAVTYPEVOR or navKind == "VORDME" or navKind == "VOR/DME"
         }
     end
 
@@ -1571,6 +1574,8 @@ local function checkSetIlsFoTune(tune)
     end
     if tune.type == "dme" then
         return get(P.nav2freq) == tune.value
+            and (not tune.isVor or get(P.mmrinstalled) ~= def.ON
+                or (get(P.mmrfoactmode) == def.MMRVOR and get(P.mmrfoactvalue) == tune.value))
     end
     if (tune.type == "mmr" or tune.type == "scat") and get(P.mmrinstalled) == def.ON then
         return (get(P.mmrfoactvalue) == tune.value) and (get(P.mmrfoactmode) == tune.mode)
@@ -1596,6 +1601,11 @@ local function applySetIlsFoTune(tune)
         return
     end
     if tune.type == "dme" then
+        if tune.isVor and get(P.mmrinstalled) == def.ON then
+            helpers.mmrCopyActToStby(def.MMRFO)
+            set(P.mmrfoactmode, def.MMRVOR)
+            set(P.mmrfoactvalue, tune.value)
+        end
         set(P.nav2stdbyfreq, get(P.nav2freq))
         set(P.nav2freq, tune.value)
         return
@@ -7089,6 +7099,42 @@ function M.fillProcedureTable()
                         local plan = buildSetIlsPlan(loop)
                         return foTuneConfirmText(plan.foTune)
                     end,
+                    nextStep = 'set_capt_efis_vor2'
+                },
+                ['set_capt_efis_vor2'] = {
+                    skipIf = function(loop)
+                        local tune = buildSetIlsPlan(loop).foTune
+                        return not (tune and tune.type == "dme" and tune.isVor)
+                            or not checkSetIlsFoTune(tune)
+                            or P.getEfisVorSelectorPosition("capt", 2) == nil
+                    end,
+                    check = function() return P.isEfisVorSelected("capt", 2) end,
+                    action = function(loop)
+                        local tune = buildSetIlsPlan(loop).foTune
+                        if tune and tune.type == "dme" and tune.isVor and checkSetIlsFoTune(tune) then
+                            P.selectEfisVor("capt", 2)
+                        end
+                    end,
+                    advice = "Set Captain E F I S V O R two",
+                    confirm = "Captain E F I S V O R two checked",
+                    nextStep = 'set_fo_efis_vor2'
+                },
+                ['set_fo_efis_vor2'] = {
+                    skipIf = function(loop)
+                        local tune = buildSetIlsPlan(loop).foTune
+                        return not (tune and tune.type == "dme" and tune.isVor)
+                            or not checkSetIlsFoTune(tune)
+                            or P.getEfisVorSelectorPosition("fo", 2) == nil
+                    end,
+                    check = function() return P.isEfisVorSelected("fo", 2) end,
+                    action = function(loop)
+                        local tune = buildSetIlsPlan(loop).foTune
+                        if tune and tune.type == "dme" and tune.isVor and checkSetIlsFoTune(tune) then
+                            P.selectEfisVor("fo", 2)
+                        end
+                    end,
+                    advice = "Set Copilot E F I S V O R two",
+                    confirm = "Copilot E F I S V O R two checked",
                     nextStep = 'view_main_panel'
                 },
                 ['view_main_panel'] = {
@@ -7652,6 +7698,23 @@ function M.fillProcedureTable()
                 },
                 ['view_main_panel'] = {
                     view = function() return P.configvalues[def.CONFIGVIEWMAINPANEL] end,
+                    nextStep = 'set_captain_efis_vor1'
+                },
+                ['set_captain_efis_vor1'] = {
+                    skipIf = function(loop)
+                        local plan = P.getDepartureNavLoopPlan(loop)
+                        return not (plan and plan.captain) or not P.departureNavTuneMatches(plan)
+                            or P.getEfisVorSelectorPosition("capt", 1) == nil
+                    end,
+                    check = function() return P.isEfisVorSelected("capt", 1) end,
+                    action = function(loop)
+                        local plan = P.getDepartureNavLoopPlan(loop)
+                        if plan and plan.captain and P.departureNavTuneMatches(plan) then
+                            P.selectEfisVor("capt", 1)
+                        end
+                    end,
+                    advice = "Set Captain E F I S V O R one",
+                    confirm = "Captain E F I S V O R one checked",
                     nextStep = 'record_departure_nav_completion'
                 },
                 ['record_departure_nav_completion'] = {
