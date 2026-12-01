@@ -1211,6 +1211,12 @@ local function buildSetIlsPlan(loop)
         end
         local value = dmeInfo[def.DESTDMEFREQ] ~= 0 and dmeInfo[def.DESTDMEFREQ] or dmeInfo[def.DESTFREQ]
         local navKind = dmeInfo._supportNavKind or dmeInfo[def.DESTNAVTYPE]
+        if navdata.isScatI and (not (navKind == "VOR" or navKind == "VORDME" or navKind == "VOR/DME"
+            or navKind == "DME" or navKind == "TACAN")
+            or not tonumber(value) or value < 10800 or value > 11795 or value % 5 ~= 0) then
+            plan.foNeedsDmeWarning = true
+            return nil
+        end
         return {
             type = "dme",
             value = value,
@@ -1224,7 +1230,12 @@ local function buildSetIlsPlan(loop)
         if lpvCapable and channelValue then
             local tuneType = navdata.isScatI and "scat" or "mmr"
             plan.captTune = { type = tuneType, value = channelValue, mode = def.MMRGLS }
-            plan.foTune = { type = tuneType, value = channelValue, mode = def.MMRGLS }
+            if not navdata.isScatI then
+                plan.foTune = { type = tuneType, value = channelValue, mode = def.MMRGLS }
+            end
+        end
+        if navdata.isScatI then
+            plan.foTune = dmeTune()
         end
     elseif guidanceProfile and guidanceProfile.approachFamily == "lpv" then
         if lpvCapable and channelValue then
@@ -7205,6 +7216,7 @@ function M.fillProcedureTable()
                         local navdata = getSetIlsNavdata(loop)
                         if not navdata then return true end
                         if not shouldManageSetIlsCourseSelectors(loop) then return true end
+                        if navdata.isScatI then return true end
                         local navType = navdata[def.DESTNAVTYPE]
                         if navType == def.NAVTYPEGLS then return false end
                         if navType == def.NAVTYPERNAV then return true end

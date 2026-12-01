@@ -495,7 +495,7 @@ setIls.steps.announce_approach_type.action(loop)
 assert(messages[1]:find("S C A T One Approach", 1, true)
     and messages[1]:find("Channel 0 8 8 7 0", 1, true), "SCAT announcement keeps leading zero")
 assert(setIls.steps.set_capt_freq.advice(loop) == "Set Captain Channel 0 8 8 7 0", "Captain advice pads to five digits")
-assert(setIls.steps.set_fo_freq.advice(loop) == "Set Copilot Channel 0 8 8 7 0", "FO advice pads to five digits")
+assert(setIls.steps.set_fo_freq.skipIf(loop), "SCAT without supporting NAV must leave the FO receiver alone")
 assert(not setIls.steps.set_capt_freq.skipIf(loop), "SCAT requires MMR but not unrelated LPV option")
 assert(not setIls.steps.set_capt_freq.check(loop), "Auto mode must establish receiver authority even if raw channel already matches")
 
@@ -526,20 +526,20 @@ set = function(ref, value)
 end
 setIls.steps.set_capt_freq.action(loop)
 setIls.steps.set_fo_freq.action(loop)
-assert(setIls.steps.set_capt_freq.check(loop) and setIls.steps.set_fo_freq.check(loop), "Auto command-path tuning completes on both sides")
-assert(writes == 0 and drafts.capt == "08870" and drafts.fo == "08870", "never write active MMR fields for SCAT")
+assert(setIls.steps.set_capt_freq.check(loop), "Auto command-path tuning completes on the Captain side")
+assert(writes == 0 and drafts.capt == "08870" and drafts.fo == "", "SCAT uses only the Captain keypad, never active-field writes")
 assert(setIls.steps.set_capt_freq.confirm(loop) == "Captain Channel checked and 0 8 8 7 0", "Captain confirmation retains zero")
-assert(setIls.steps.set_fo_freq.confirm(loop) == "Copilot Channel checked and 0 8 8 7 0", "FO confirmation retains zero")
-assert(not setIls.steps.set_capt_course.skipIf(loop) and not setIls.steps.set_fo_course.skipIf(loop), "manage both SCAT courses")
+assert(not setIls.steps.set_capt_course.skipIf(loop) and setIls.steps.set_fo_course.skipIf(loop), "SCAT manages Captain Course only")
 setIls.steps.set_capt_course.action(loop)
-setIls.steps.set_fo_course.action(loop)
-assert(values.mcppilotcourse == 222 and values.mcpcopilotcourse == 222, "SCAT course is authoritative despite generic course_valid=0")
+assert(values.mcppilotcourse == 222 and values.mcpcopilotcourse == 4, "SCAT course is authoritative and FO Course remains untouched")
 
 local prior = #commands
 yal.configvalues[def.CONFIGVOICEADVICEONLY] = def.ON
 loop = {}
 setIls.steps.find_navdata.branch(loop)
 assert(setIls.steps.set_capt_freq.check(loop), "Advice can accept a manually set matching receiver")
+assert(setIls.steps.set_fo_freq.skipIf(loop) and setIls.steps.set_fo_course.skipIf(loop),
+    "Advice does not request a second SCAT channel or course")
 assert(not setIls.steps.set_capt_freq.runActionInAdviceMode and #commands == prior, "Advice does not run MMR actions")
 
 local changed = copy(scat)
@@ -608,5 +608,53 @@ assert(setIls.steps.find_navdata.branch(loop) == "announce_approach_type", "nati
 setIls.steps.set_capt_freq.action(loop)
 assert(values.captMode == def.MMRGLS and values.captValue == 20591 and #commands == prior,
     "native GLS retains existing direct tuning, never SCAT keypad commands")
+assert(not setIls.steps.set_fo_freq.skipIf(loop) and not setIls.steps.set_fo_course.skipIf(loop),
+    "native GLS still requires both receiver channels and courses")
+setIls.steps.set_fo_freq.action(loop)
+assert(values.foMode == def.MMRGLS and values.foValue == 20591, "native GLS FO tuning unchanged")
+
+local lpv = copy(nativeGls)
+lpv.procedure_type, lpv.procedure_id, lpv.resolved_nav_kind, lpv.channel = "RNAV", "R22-L", "LPV", 97297
+assert(validate(lpv))
+activeApproachFixture, values.fmsselectedapp = lpv, lpv.procedure_id
+loop = {}
+setIls.steps.find_navdata.branch(loop)
+setIls.steps.set_capt_freq.action(loop)
+assert(values.captMode == def.MMRLPV and values.captValue == 97297,
+    "LPV retains its own MMR mode and channel")
+assert(setIls.steps.set_fo_freq.skipIf(loop) and setIls.steps.set_fo_course.skipIf(loop),
+    "LPV remains Captain-only without supporting NAV")
+
+local supportedScat = copy(scat)
+supportedScat.support_nav_valid, supportedScat.support_nav_role = true, "support_nav"
+supportedScat.support_nav_kind, supportedScat.support_nav_ident = "VOR/DME", "HMF"
+supportedScat.support_nav_frequency_raw = 11370
+assert(validate(supportedScat))
+activeApproachFixture, values.fmsselectedapp = supportedScat, supportedScat.procedure_id
+yal.nav2freq, yal.nav2stdbyfreq = "nav2", "nav2Standby"
+values.nav2, values.captMode, values.captValue = 11030, def.MMRGLS, 8870
+values.foMode, values.foValue = def.MMRGLS, 20591
+loop = {}
+setIls.steps.find_navdata.branch(loop)
+assert(not setIls.steps.set_fo_freq.skipIf(loop), "SCAT may use FO for a real supporting VOR/DME")
+assert(not setIls.steps.set_fo_freq.runActionInAdviceMode, "support tuning remains manual in Advice")
+assert(setIls.steps.set_fo_freq.advice(loop):find("D M E Frequency 1 1 3 , 7 0", 1, true),
+    "support advice uses existing spaced frequency formatting")
+setIls.steps.set_fo_freq.action(loop)
+assert(values.nav2 == 11370 and values.nav2Standby == 11030
+    and values.foMode == def.MMRVOR and values.foValue == 11370,
+    "support tuning uses existing NAV2/MMR VOR action, not SCAT FO tuning")
+assert(values.captMode == def.MMRGLS and values.captValue == 8870 and setIls.steps.set_fo_course.skipIf(loop),
+    "support tuning preserves Captain SCAT and never manages FO Course")
+
+supportedScat.support_nav_kind, supportedScat.support_nav_ident = "NDB", "HF"
+supportedScat.support_nav_frequency_raw = 326
+assert(validate(supportedScat))
+assert(setIls.steps.set_fo_freq.skipIf(loop), "NDB support must not be tuned into NAV2")
+supportedScat.support_nav_kind, supportedScat.support_nav_ident = "VOR/DME", "HMF"
+supportedScat.support_nav_frequency_raw = 11370
+yal.getEfisVorSelectorPosition = function() return 0 end
+assert(not setIls.steps.set_capt_efis_vor2.skipIf(loop) and not setIls.steps.set_fo_efis_vor2.skipIf(loop),
+    "confirmed SCAT supporting VOR uses existing Captain/FO EFIS VOR2 checks")
 
 print("test_approach_ref_v2: API v2/v3 and optional SCAT checks passed")

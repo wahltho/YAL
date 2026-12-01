@@ -5585,6 +5585,30 @@ function P.getApproachPfdModeLabel(mode)
     return info and info.label or nil
 end
 
+function P.isScatMmrSelected(side, routed)
+    local yal = _G.yal
+    if not yal or not yal.approachRef or not yal.approachRef.scat_selected
+        or not yal.mmrinstalled or get(yal.mmrinstalled) ~= def.ON then
+        return false
+    end
+    local useFo = (side == def.MMRFO or side == "fo")
+    if routed and yal.vhfnavsource then
+        local source = get(yal.vhfnavsource)
+        if source == -1 then useFo = false elseif source == 1 then useFo = true end
+    end
+    local modeRef, valueRef
+    if useFo then
+        modeRef, valueRef = yal.mmrfoactmode, yal.mmrfoactvalue
+    else
+        modeRef, valueRef = yal.mmrcptactmode, yal.mmrcptactvalue
+    end
+    if not modeRef or not valueRef or get(modeRef) ~= def.MMRGLS then return false end
+    -- The optional SCAT extension reserves short, zero-prefixed channels.
+    -- Receiver identity is independent of the current FMC approach selection.
+    local channel = tonumber(get(valueRef))
+    return channel ~= nil and channel >= 1000 and channel <= 9999 and channel % 1 == 0
+end
+
 function P.getCurrentApproachModeLabel(side)
     local yal = _G.yal
     if not yal then
@@ -5592,11 +5616,12 @@ function P.getCurrentApproachModeLabel(side)
     end
 
     local useFo = (side == 2 or side == "fo")
+    local scat = P.isScatMmrSelected(side, true)
     local pfdModeRef = useFo and yal.autopilotpfdmodefo or yal.autopilotpfdmode
     if pfdModeRef then
         local label = P.getApproachPfdModeLabel(get(pfdModeRef))
         if label then
-            return label
+            return (label == "G L S" and scat) and "S C A T One" or label
         end
     end
 
@@ -5610,7 +5635,7 @@ function P.getCurrentApproachModeLabel(side)
     local gsRef = yal.apgscapturedstat
 
     if glsLocRef and glsGsRef and (get(glsLocRef) ~= 0 or get(glsGsRef) ~= 0) then
-        return "G L S"
+        return scat and "S C A T One" or "G L S"
     end
     if lpvLocRef and lpvGsRef and (get(lpvLocRef) ~= 0 or get(lpvGsRef) ~= 0) then
         return "L P V"
