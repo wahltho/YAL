@@ -316,6 +316,10 @@ yal = {
     mcpcopilotcourse = "mcpcopilotcourse",
     navdatatable = {},
     commandtableentry = function(_, message) messages[#messages + 1] = message end,
+    getApproachPreparationSelectionKey = function()
+        return values.desicao .. "|" .. values.desrwy .. "|" .. values.fmsselectedapp
+    end,
+    shouldPrepareRnavIan = function() return false end,
     getDestinationRunwayHeadingMag = function()
         runwayFallbackCalls = runwayFallbackCalls + 1
         return 14

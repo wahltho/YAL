@@ -94,6 +94,7 @@ These checklists can be started at any time via the `Plugins -> Yet Another Lind
 - Shutdown: Returns the aircraft to a cold-and-dark state.
 - Tests: Executes a sequence of system tests.
 - Set ILS/GLS Freq/Course: Can be run manually and is also called automatically during approach setup. When NAV2 is tuned to a supporting VOR or VOR/DME, YAL also checks VOR2 on both Captain and FO EFIS panels. Automatic Functions selects it; Voice Advice Only requests it without moving the switches. Pure DME/TACAN support and informational navaid announcements do not change these selectors. The other bearing selectors and ND mode remain unchanged.
+- RNAV/IAN preparation: For a suitable RNAV approach with IAN installed, Set ILS/GLS also checks both NAV/MMR sources before Captain Course. Existing non-ILS VOR frequencies and a tuned supporting VOR are retained; otherwise YAL uses 108.00 as a non-ILS parking frequency and selects VOR mode when MMR is installed. Previous active tuning is preserved in standby. Automatic Functions performs the changes; Voice Advice Only requests them. A selected FMC ILS-disable state already satisfies this source check and is not changed by YAL. ILS, GLS, LPV/LP and API-classified RNP AR approaches are not reconfigured as IAN. Without the optional Approach-Ref API, existing FAC/GP evidence is required. APP selection and capture monitoring remain the pilot's responsibility.
 - Set Landing Flaps/VREF: Sets or verifies landing flap, VREF and autobrake targets.
 - Set Takeoff Flaps: Sets or verifies takeoff flap setting.
 

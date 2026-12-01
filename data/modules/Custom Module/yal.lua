@@ -3687,6 +3687,81 @@ function P.getDepartureNavLoopPlan(loop)
     }
 end
 
+function P.getApproachPreparationSelectionKey()
+    local icao = P.desicao and get(P.desicao)
+    local runway = P.desrwy and get(P.desrwy)
+    local approach = P.fmsselectedapp and helpers.normalizeRawSelectedApproachId(get(P.fmsselectedapp))
+    if not icao or icao == "" or not runway or runway == "" or not approach then return nil end
+    return tostring(icao) .. "|" .. tostring(runway) .. "|" .. approach
+end
+
+function P.shouldPrepareRnavIan(loop, plan)
+    if not loop or not loop.ianPreparationSelectionKey
+        or loop.ianPreparationSelectionKey ~= P.getApproachPreparationSelectionKey()
+        or not P.iannotinstalled or get(P.iannotinstalled) ~= def.OFF then return false end
+    local guidance = plan and plan.guidanceProfile
+    if not guidance or guidance.approachFamily ~= "rnav" or guidance.isLateralOnly then return false end
+    local snapshot = loop.approachRefAccepted and loop.approachRefSnapshot
+    if snapshot and not snapshot.course_valid then return false end
+    -- Static API eligibility can precede FAC availability while an old landing source is selected.
+    if guidance.procedureClassValid then return guidance.ianEligible == true end
+    return guidance.facGpPossible == true
+end
+
+function P.getIanReceiverPreparation(side)
+    if side ~= def.MMRCAPTAIN and side ~= def.MMRFO then return nil end
+    if P.fmsilsdisable and get(P.fmsilsdisable) == def.ON then return { ready = true } end
+    local prefix = side == def.MMRCAPTAIN and "mmrcpt" or "mmrfo"
+    local nav = P["nav" .. side .. "freq"]
+    local mode, active = P[prefix .. "actmode"], P[prefix .. "actvalue"]
+    local frequency = nav and tonumber(get(nav))
+    local installed = P.mmrinstalled and get(P.mmrinstalled)
+    if not frequency or frequency < 10800 or frequency > 11795 or frequency % 5 ~= 0
+        or (installed ~= def.ON and installed ~= def.OFF) then return nil end
+    local activeMode = mode and tonumber(get(mode))
+    local activeValue = active and tonumber(get(active))
+    if installed == def.ON and (not activeMode or activeMode < def.MMRVOR or activeMode > def.MMRLPV
+        or activeMode % 1 ~= 0 or not activeValue or activeValue ~= activeValue
+        or activeValue < 0 or activeValue > 99999) then return nil end
+    local function isVorFrequency(value)
+        return value and value >= 10800 and value <= 11795 and value % 5 == 0
+            and (value >= 11200 or math.floor(value / 10) % 2 == 0)
+    end
+    local target = installed == def.ON and activeMode == def.MMRVOR
+        and isVorFrequency(activeValue) and activeValue or nil
+    target = target or (isVorFrequency(frequency) and frequency) or 10800
+    return {
+        frequency = target,
+        ready = frequency == target and (installed ~= def.ON
+            or (activeMode == def.MMRVOR and activeValue == target))
+    }
+end
+
+function P.prepareIanReceiver(side)
+    local tune = P.getIanReceiverPreparation(side)
+    if not tune or tune.ready then return end
+    local prefix = side == def.MMRCAPTAIN and "mmrcpt" or "mmrfo"
+    local nav, standby = P["nav" .. side .. "freq"], P["nav" .. side .. "stdbyfreq"]
+    local mode, active = P[prefix .. "actmode"], P[prefix .. "actvalue"]
+    if get(P.mmrinstalled) == def.ON
+        and (get(mode) ~= def.MMRVOR or get(active) ~= tune.frequency) then
+        helpers.mmrCopyActToStby(side)
+        set(mode, def.MMRVOR)
+        set(active, tune.frequency)
+    end
+    if get(nav) ~= tune.frequency then
+        set(standby, get(nav))
+        set(nav, tune.frequency)
+    end
+end
+
+function P.ianReceiverAdvice(side)
+    local tune = P.getIanReceiverPreparation(side)
+    if not tune or tune.ready then return false end
+    return "Set " .. (side == def.MMRCAPTAIN and "Captain" or "Copilot")
+        .. " N A V frequency " .. helpers.addspaces(helpers.formatILSFrequency(tune.frequency)) .. " for I A N"
+end
+
 function P.getEfisVorSelectorPosition(side, receiver)
     if (side ~= "capt" and side ~= "fo") or (receiver ~= 1 and receiver ~= 2) then return nil end
     local ref = P["efisvor" .. receiver .. (side == "capt" and "pilotpos" or "fopos")]
