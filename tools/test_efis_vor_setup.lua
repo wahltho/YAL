@@ -14,10 +14,12 @@ package.preload.ffi = function()
     return { os = "OSX", load = function() return {} end, cdef = function() end }
 end
 function globalProperty(ref) return ref end
-local refs, commands, dme, mode = {}, {}, nil, "compat"
+local refs, commands, writes, dme, mode = {}, {}, {}, nil, "compat"
 function get(ref) return refs[ref] end
 function isProperty(ref) return ref ~= nil and refs[ref] ~= nil end
 function set(ref, value, index)
+    assert(ref, "must not write a missing dataref")
+    writes[#writes + 1] = { ref, value, index }
     if index then
         refs[ref] = refs[ref] or {}
         refs[ref][index] = value
@@ -48,6 +50,7 @@ helpers = {
     end,
     addspaces = function(value) return tostring(value) end,
     formatILSFrequency = realHelpers.formatILSFrequency,
+    formatRunwayDesignator = realHelpers.formatRunwayDesignator,
     spellNato = function(value) return value end,
     roundnumber = function(value) return math.floor(value + 0.5) end
 }
@@ -96,7 +99,7 @@ local function fixture(advice, mmr)
         ground = def.OFF, battery = def.ON, time = 0,
         arrival = "TEST", runway = "09", app = "I09"
     }
-    commands, dme = {}, nil
+    commands, writes, dme = {}, {}, nil
     mode = mmr and "managed" or "compat"
     yal.commandtable, yal.navdatatable = {}, {}
     yal.configvalues[def.CONFIGAUTOFUNCTIONS] = advice and def.OFF or def.ON
@@ -121,7 +124,8 @@ local function start(id, step)
     return loop, proc.steps[step], proc.loop
 end
 
-local function support(loop, kind, legacy, primaryHasDme)
+local function support(loop, kind, legacy, primaryHasDme, frequency, ident)
+    frequency, ident = frequency or 11320, ident or "TST"
     local nav = {
         [def.DESTICAO] = "TEST", [def.DESTRWY] = "09", [def.DESTNAVTYPE] = def.NAVTYPEILS,
         [def.DESTNAVID] = "ITST", [def.DESTFREQ] = 11030,
@@ -129,12 +133,12 @@ local function support(loop, kind, legacy, primaryHasDme)
     }
     if legacy then
         dme = {
-            [def.DESTNAVTYPE] = kind, [def.DESTNAVID] = "TST", [def.DESTFREQ] = 11320,
-            [def.DESTDMEIDENT] = "TST", [def.DESTDMEFREQ] = 11320
+            [def.DESTNAVTYPE] = kind, [def.DESTNAVID] = ident, [def.DESTFREQ] = frequency,
+            [def.DESTDMEIDENT] = ident, [def.DESTDMEFREQ] = frequency
         }
     else
         nav._source, nav._hasSupportNav = "zibo_api", true
-        nav._supportNavKind, nav._supportNavIdent, nav._supportNavFrequency = kind, "TST", 11320
+        nav._supportNavKind, nav._supportNavIdent, nav._supportNavFrequency = kind, ident, frequency
     end
     loop.apiNavdata = nav
 end
@@ -181,14 +185,14 @@ for _, mmr in ipairs({ false, true }) do
                 local loop = start(approachId, "set_capt_efis_vor2")
                 support(loop, kind, legacy)
                 local steps = yal.proceduretable[approachId].steps
-                local isVor = kind == "VOR" or kind == "VORDME" or kind == "VOR/DME"
-                assert(steps.set_capt_efis_vor2.skipIf(loop) == not isVor,
+                local usesVorMode = kind == "VOR" or kind == "VORDME" or kind == "VOR/DME" or kind == "DME"
+                assert(steps.set_capt_efis_vor2.skipIf(loop) == not usesVorMode,
                     kind .. " retains station kind through the actual API/legacy tune plan")
-                assert(steps.set_fo_efis_vor2.skipIf(loop) == not isVor)
-                if not isVor then
+                assert(steps.set_fo_efis_vor2.skipIf(loop) == not usesVorMode)
+                if not usesVorMode then
                     steps.set_capt_efis_vor2.action(loop)
                     steps.set_fo_efis_vor2.action(loop)
-                    assert(#commands == 0, "non-VOR support never moves EFIS")
+                    assert(#commands == 0, "TACAN and unknown support do not gain EFIS actions")
                 end
             end
         end
@@ -248,47 +252,175 @@ for _, mmr in ipairs({ false, true }) do
             "matching NAV2 frequency alone is insufficient while MMR is still in ILS mode")
     end
 
-    for _, kind in ipairs({ "DME", "TACAN" }) do
-        fixture(false, mmr)
-        loop = start(approachId, "set_fo_freq")
-        support(loop, kind)
-        refs.foMode, refs.foValue = def.MMRILS, 11030
-        yal.proceduretable[approachId].steps.set_fo_freq.action(loop)
-        assert(refs.foMode == def.MMRILS and refs.foValue == 11030,
-            "pure DME/TACAN retains its old MMR behavior")
+    fixture(false, mmr)
+    loop = start(approachId, "set_fo_freq")
+    support(loop, "TACAN")
+    refs.foMode, refs.foValue = def.MMRILS, 11030
+    yal.proceduretable[approachId].steps.set_fo_freq.action(loop)
+    assert(refs.foMode == def.MMRILS and refs.foValue == 11030,
+        "TACAN retains its old MMR behavior")
+end
+
+-- CYWG ILS31 / standalone YWI DME: run real tuning and both EFIS steps.
+for _, legacy in ipairs({ false, true }) do
+    for _, mmr in ipairs({ false, true }) do
+        for _, advice in ipairs({ false, true }) do
+            for _, oldMode in ipairs({ def.MMRILS, def.MMRGLS, def.MMRLPV }) do
+                for _, mirrorMatches in ipairs({ false, true }) do
+                    for _, initial in ipairs({ -1, 0, 1 }) do
+                        fixture(advice, mmr)
+                        local loop, step, index = start(approachId, "set_fo_freq")
+                        support(loop, "DME", legacy, false, 11670, "YWI")
+                        local steps = yal.proceduretable[approachId].steps
+                        refs.captMode, refs.captValue, refs.nav1 = def.MMRILS, 11030, 11030
+                        refs.foMode, refs.foValue = oldMode, oldMode == def.MMRILS and 11030 or 69404
+                        refs.nav2 = mirrorMatches and 11670 or 11200
+                        refs.capt2, refs.fo2 = initial, initial
+                        local originalValue = refs.foValue
+                        assert(not step.skipIf(loop))
+                        assert(step.check(loop) == (not mmr and mirrorMatches))
+                        assert(steps.set_capt_efis_vor2.skipIf(loop) == (mmr or not mirrorMatches),
+                            "EFIS must wait for actual supporting frequency and MMR readiness")
+                        steps.announce_support_navaid.action(loop)
+                        assert(yal.commandtable[1][2]:find("Supporting D M E", 1, true)
+                            and yal.commandtable[1][2]:find("YWI", 1, true),
+                            "the VOR reception mode must not relabel a standalone DME as a VOR")
+                        yal.runProcedureLoop(index)
+                        if advice and (mmr or not mirrorMatches) then
+                            local key = yal.procedureSpeechKey(approachId, "set_fo_freq", "advice")
+                            local record = assert(yal.conditionalSpeech.records[key])
+                            assert(#writes == 0 and #commands == 0)
+                            assert(refs.nav2 == (mirrorMatches and 11670 or 11200)
+                                and refs.foMode == oldMode and refs.foValue == originalValue)
+                            assert(step.advice(loop):find("D M E Frequency 116,70", 1, true))
+                            assert((step.advice(loop):find("M M R to V O R mode", 1, true) ~= nil) == mmr,
+                                "Advice must name the required MMR mode, but not request an absent MMR")
+                            refs.nav2 = 11670
+                            if mmr then refs.foMode, refs.foValue = def.MMRVOR, 11670 end
+                            yal.refreshConditionalSpeech()
+                            assert(not yal.conditionalSpeech:valid(record))
+                            yal.runProcedureLoop(index)
+                        elseif loop.currentStepName == "set_fo_freq" then
+                            yal.runProcedureLoop(index)
+                        end
+                        assert(step.check(loop) and loop.currentStepName == "set_capt_efis_vor2")
+                        if not advice then
+                            assert(refs.nav2Standby == (not mirrorMatches and 11200 or nil),
+                                "mode-only correction must not overwrite NAV2 standby")
+                            if mmr then
+                                assert(refs.foMode == def.MMRVOR and refs.foValue == 11670)
+                                assert(refs.foStandbyMode == oldMode and refs.foStandbyValue == originalValue)
+                            else
+                                assert(refs.foMode == oldMode and refs.foValue == originalValue
+                                    and refs.foStandbyMode == nil, "upstream without MMR changes NAV2 only")
+                            end
+                        end
+                        for _, name in ipairs({ "set_capt_efis_vor2", "set_fo_efis_vor2" }) do
+                            local selector = steps[name]
+                            assert(not selector.skipIf(loop), "standalone DME must reach both EFIS checks")
+                            for _ = 1, 3 do
+                                if loop.currentStepName == name then yal.runProcedureLoop(index) end
+                            end
+                            if advice and initial ~= 1 then
+                                local key = yal.procedureSpeechKey(approachId, name, "advice")
+                                local record = assert(yal.conditionalSpeech.records[key])
+                                assert(#writes == 0 and #commands == 0)
+                                refs[name == "set_capt_efis_vor2" and "capt2" or "fo2"] = 1
+                                yal.refreshConditionalSpeech()
+                                assert(not yal.conditionalSpeech:valid(record))
+                                yal.runProcedureLoop(index)
+                            end
+                            assert(selector.check(loop))
+                        end
+                        assert(loop.currentStepName == "view_main_panel")
+                        assert(refs.captMode == def.MMRILS and refs.captValue == 11030 and refs.nav1 == 11030,
+                            "primary Captain ILS stays unchanged")
+                        assert(refs.capt1 == -1 and refs.fo1 == -1)
+                        assert(#commands == (advice and 0 or 2 * (1 - initial)))
+                        if advice then assert(#writes == 0 and refs.foStandbyMode == nil) end
+                    end
+                end
+            end
+        end
     end
 end
 
-fixture(true, true)
-local loop, step, index = start(approachId, "set_capt_efis_vor2")
-support(loop, "VOR")
-yal.runProcedureLoop(index)
-local key = yal.procedureSpeechKey(approachId, loop.currentStepName, "advice")
-local record = assert(yal.conditionalSpeech.records[key])
+-- Repairing only the sim NAV2 mirror must not overwrite an already valid MMR standby.
+fixture(false, true)
+local loop, step = start(approachId, "set_fo_freq")
+support(loop, "DME", false, false, 11670, "YWI")
+refs.foMode, refs.foValue, refs.foStandbyMode, refs.foStandbyValue = def.MMRVOR, 11670, def.MMRILS, 11030
 refs.nav2 = 11200
-yal.refreshConditionalSpeech()
-assert(not yal.conditionalSpeech:valid(record), "retuning NAV2 withdraws old selector advice")
-assert(step.skipIf(loop))
 step.action(loop)
-assert(#commands == 0, "stale tuning cannot dispatch another selector command")
+assert(step.check(loop) and refs.nav2Standby == 11200)
+assert(refs.foStandbyMode == def.MMRILS and refs.foStandbyValue == 11030)
+local written = #writes
+step.action(loop)
+assert(#writes == written, "already prepared DME tuning is not written again")
 
-for _, command in ipairs({ "abortprocedure", "skipprocedure" }) do
-    fixture(true, false)
-    loop, step, index = start(approachId, "set_capt_efis_vor2")
-    support(loop, "VOR")
+-- Manual mode selection and frequency entry can happen in separate pilot actions.
+fixture(true, true)
+do
+    local loop, step, index = start(approachId, "set_fo_freq")
+    support(loop, "DME", false, false, 11670, "YWI")
+    refs.foMode, refs.foValue, refs.nav2 = def.MMRILS, 11030, 11670
     yal.runProcedureLoop(index)
-    key = yal.procedureSpeechKey(approachId, loop.currentStepName, "advice")
-    record = assert(yal.conditionalSpeech.records[key])
-    yal[command]()
+    local key = yal.procedureSpeechKey(approachId, "set_fo_freq", "advice")
+    local old = assert(yal.conditionalSpeech.records[key])
+    refs.foMode, refs.foValue, refs.nav2 = def.MMRVOR, 11320, 11320
+    yal.refreshConditionalSpeech()
+    assert(not yal.conditionalSpeech:valid(old), "mode advice is obsolete once VOR mode is selected")
     yal.runProcedureLoop(index)
-    assert(not yal.conditionalSpeech:valid(record) and #commands == 0,
-        command .. " cancels the existing procedure-owned selector advice")
+    local current = assert(yal.conditionalSpeech.records[key])
+    assert(yal.conditionalSpeech:valid(current) and step.advice(loop) == "Set Copilot D M E Frequency 116,70 (YWI)")
+    assert(#writes == 0 and #commands == 0)
+end
+
+for _, advice in ipairs({ false, true }) do
+    fixture(advice, false)
+    local index
+    loop, step, index = start(approachId, "set_fo_freq")
+    support(loop, "DME", true)
+    refs.foMode, refs.foValue, refs.nav2 = nil, nil, 11200
+    yal.runProcedureLoop(index)
+    assert((#writes == 0) == advice, "upstream without MMR must not depend on MMR properties")
+    if not advice then assert(refs.nav2 == 11320 and step.check(loop)) end
+end
+
+for _, kind in ipairs({ "VOR", "DME" }) do
+    for _, name in ipairs({ "set_capt_efis_vor2", "set_fo_efis_vor2" }) do
+        for _, change in ipairs({ "retune", "mmr_mode", "abortprocedure", "skipprocedure", "skipprocedurestep" }) do
+            fixture(true, true)
+            local index
+            loop, step, index = start(approachId, name)
+            support(loop, kind)
+            yal.runProcedureLoop(index)
+            local key = yal.procedureSpeechKey(approachId, name, "advice")
+            local record = assert(yal.conditionalSpeech.records[key])
+            if change == "retune" or change == "mmr_mode" then
+                if change == "retune" then refs.nav2 = 11200 else refs.foMode = def.MMRILS end
+                yal.refreshConditionalSpeech()
+                assert(step.skipIf(loop))
+                step.action(loop)
+            else
+                yal[change]()
+                yal.runProcedureLoop(index)
+            end
+            assert(not yal.conditionalSpeech:valid(record) and #commands == 0,
+                kind .. " " .. change .. " withdraws stale selector advice without moving a switch")
+            for _, write in ipairs(writes) do
+                assert(write[1] == "status", "Skip may mark completion, but Advice cannot change NAV/MMR settings")
+            end
+        end
+    end
 end
 
 fixture(false, false)
 loop, step = start(approachId, "set_capt_efis_vor2")
 support(loop, "VOR", false, true)
 assert(step.skipIf(loop), "ILS with its own DME never forces a supporting VOR selector")
+support(loop, "DME", false, true)
+assert(step.skipIf(loop), "ILS with its own DME does not force a separate DME selector either")
 loop.apiNavdata = nil
 loop.approachRefAccepted, loop.approachRefSnapshot = true, {
     selected = true, nav_valid = false, course_valid = true,
@@ -300,7 +432,8 @@ for _, navType in ipairs({ def.NAVTYPEGLS, def.NAVTYPELPV, def.NAVTYPERNAV }) do
     loop, step = start(approachId, "set_capt_efis_vor2")
     support(loop, "DME")
     loop.apiNavdata[def.DESTNAVTYPE] = navType
-    assert(step.skipIf(loop), "non-VOR " .. navType .. " tuning never forces a VOR selector")
+    assert(step.skipIf(loop) == (navType == def.NAVTYPEGLS),
+        navType .. " only selects VOR2 for an actual separate supporting DME, not a primary channel")
 end
 
 -- Missing or animated selectors are neither another receiver nor a reached VOR endpoint.

@@ -1222,7 +1222,8 @@ local function buildSetIlsPlan(loop)
             value = value,
             ident = dmeInfo[def.DESTDMEIDENT] or dmeInfo[def.DESTNAVID] or "",
             navKind = navKind,
-            isVor = navKind == def.NAVTYPEVOR or navKind == "VORDME" or navKind == "VOR/DME"
+            useVorMode = navKind == def.NAVTYPEVOR or navKind == "VORDME" or navKind == "VOR/DME"
+                or navKind == def.NAVTYPEDME
         }
     end
 
@@ -1585,7 +1586,7 @@ local function checkSetIlsFoTune(tune)
     end
     if tune.type == "dme" then
         return get(P.nav2freq) == tune.value
-            and (not tune.isVor or get(P.mmrinstalled) ~= def.ON
+            and (not tune.useVorMode or get(P.mmrinstalled) ~= def.ON
                 or (get(P.mmrfoactmode) == def.MMRVOR and get(P.mmrfoactvalue) == tune.value))
     end
     if (tune.type == "mmr" or tune.type == "scat") and get(P.mmrinstalled) == def.ON then
@@ -1612,13 +1613,16 @@ local function applySetIlsFoTune(tune)
         return
     end
     if tune.type == "dme" then
-        if tune.isVor and get(P.mmrinstalled) == def.ON then
+        if tune.useVorMode and get(P.mmrinstalled) == def.ON
+            and (get(P.mmrfoactmode) ~= def.MMRVOR or get(P.mmrfoactvalue) ~= tune.value) then
             helpers.mmrCopyActToStby(def.MMRFO)
             set(P.mmrfoactmode, def.MMRVOR)
             set(P.mmrfoactvalue, tune.value)
         end
-        set(P.nav2stdbyfreq, get(P.nav2freq))
-        set(P.nav2freq, tune.value)
+        if get(P.nav2freq) ~= tune.value then
+            set(P.nav2stdbyfreq, get(P.nav2freq))
+            set(P.nav2freq, tune.value)
+        end
         return
     end
     if tune.type == "mmr" and get(P.mmrinstalled) == def.ON then
@@ -1637,7 +1641,11 @@ local function foTuneAdviceText(tune)
     end
     if tune.type == "dme" then
         local identText = (tune.ident and tune.ident ~= "") and (" (" .. helpers.spellNato(tune.ident) .. ")") or ""
-        return "Set Copilot D M E Frequency " .. helpers.addspaces(helpers.formatILSFrequency(tune.value)) .. identText
+        local receiverText = "Set Copilot "
+        if tune.useVorMode and get(P.mmrinstalled) == def.ON and get(P.mmrfoactmode) ~= def.MMRVOR then
+            receiverText = receiverText .. "M M R to V O R mode and "
+        end
+        return receiverText .. "D M E Frequency " .. helpers.addspaces(helpers.formatILSFrequency(tune.value)) .. identText
     end
     return "Set Copilot Channel " .. helpers.addspaces(tune.type == "scat"
         and string.format("%05d", tune.value) or tune.value)
@@ -7116,14 +7124,14 @@ function M.fillProcedureTable()
                 ['set_capt_efis_vor2'] = {
                     skipIf = function(loop)
                         local tune = buildSetIlsPlan(loop).foTune
-                        return not (tune and tune.type == "dme" and tune.isVor)
+                        return not (tune and tune.type == "dme" and tune.useVorMode)
                             or not checkSetIlsFoTune(tune)
                             or P.getEfisVorSelectorPosition("capt", 2) == nil
                     end,
                     check = function() return P.isEfisVorSelected("capt", 2) end,
                     action = function(loop)
                         local tune = buildSetIlsPlan(loop).foTune
-                        if tune and tune.type == "dme" and tune.isVor and checkSetIlsFoTune(tune) then
+                        if tune and tune.type == "dme" and tune.useVorMode and checkSetIlsFoTune(tune) then
                             P.selectEfisVor("capt", 2)
                         end
                     end,
@@ -7134,14 +7142,14 @@ function M.fillProcedureTable()
                 ['set_fo_efis_vor2'] = {
                     skipIf = function(loop)
                         local tune = buildSetIlsPlan(loop).foTune
-                        return not (tune and tune.type == "dme" and tune.isVor)
+                        return not (tune and tune.type == "dme" and tune.useVorMode)
                             or not checkSetIlsFoTune(tune)
                             or P.getEfisVorSelectorPosition("fo", 2) == nil
                     end,
                     check = function() return P.isEfisVorSelected("fo", 2) end,
                     action = function(loop)
                         local tune = buildSetIlsPlan(loop).foTune
-                        if tune and tune.type == "dme" and tune.isVor and checkSetIlsFoTune(tune) then
+                        if tune and tune.type == "dme" and tune.useVorMode and checkSetIlsFoTune(tune) then
                             P.selectEfisVor("fo", 2)
                         end
                     end,
