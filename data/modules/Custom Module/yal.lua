@@ -2644,6 +2644,8 @@ function P.bindExternalDatarefs(silentMissing)
 
     P.apcmdastat = GP("laminar/B738/autopilot/cmd_a_status")
     P.apcmdbstat = GP("laminar/B738/autopilot/cmd_b_status")
+    P.apmastercaptstat = GP("laminar/B738/autopilot/master_capt_status")
+    P.apmasterfostat = GP("laminar/B738/autopilot/master_fo_status")
 
     P.apvnavstat = GP("laminar/B738/autopilot/vnav_status1")
     P.aplnavstat = GP("laminar/B738/autopilot/lnav_status")
@@ -3709,8 +3711,30 @@ function P.shouldPrepareRnavIan(loop, plan)
     return guidance.facGpPossible == true
 end
 
+function P.getIanRelevantReceiver()
+    local source = P.vhfnavsource and tonumber(get(P.vhfnavsource))
+    if source == -1 then return def.MMRCAPTAIN end
+    if source == 1 then return def.MMRFO end
+    if source ~= 0 then return nil end
+
+    local cmdA = P.apcmdastat and get(P.apcmdastat)
+    local cmdB = P.apcmdbstat and get(P.apcmdbstat)
+    if cmdA == def.ON and cmdB == def.OFF then return def.MMRCAPTAIN end
+    if cmdB == def.ON and cmdA == def.OFF then return def.MMRFO end
+    if cmdA ~= def.OFF or cmdB ~= def.OFF then return nil end
+
+    local captain = P.apmastercaptstat and get(P.apmastercaptstat)
+    local fo = P.apmasterfostat and get(P.apmasterfostat)
+    if captain == def.ON and fo == def.OFF then return def.MMRCAPTAIN end
+    if fo == def.ON and captain == def.OFF then return def.MMRFO end
+    -- With neither CMD nor FD master active, keep YAL's Captain-side policy.
+    if captain == def.OFF and fo == def.OFF then return def.MMRCAPTAIN end
+    return nil
+end
+
 function P.getIanReceiverPreparation(side)
     if side ~= def.MMRCAPTAIN and side ~= def.MMRFO then return nil end
+    if side ~= P.getIanRelevantReceiver() then return nil end
     if P.fmsilsdisable and get(P.fmsilsdisable) == def.ON then return { ready = true } end
     local prefix = side == def.MMRCAPTAIN and "mmrcpt" or "mmrfo"
     local nav = P["nav" .. side .. "freq"]

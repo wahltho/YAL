@@ -7151,42 +7151,38 @@ function M.fillProcedureTable()
                 },
                 ['view_main_panel'] = {
                     view = function(loop, procData) return P.configvalues[def.CONFIGVIEWMAINPANEL] end,
-                    nextStep = 'prepare_capt_ian_source'
+                    nextStep = 'prepare_ian_source'
                 },
+                -- Keep saved loop step IDs usable after an in-flight YAL reload.
                 ['prepare_capt_ian_source'] = {
-                    skipIf = function(loop)
-                        return not P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop))
-                            or P.getIanReceiverPreparation(def.MMRCAPTAIN) == nil
-                    end,
-                    check = function()
-                        local tune = P.getIanReceiverPreparation(def.MMRCAPTAIN)
-                        return tune and tune.ready or false
-                    end,
-                    action = function(loop)
-                        if P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop)) then
-                            P.prepareIanReceiver(def.MMRCAPTAIN)
-                        end
-                    end,
-                    advice = function() return P.ianReceiverAdvice(def.MMRCAPTAIN) end,
-                    confirm = "Captain N A V source checked for I A N",
-                    nextStep = 'prepare_fo_ian_source'
+                    branch = function() return 'prepare_ian_source' end,
+                    nextStep = 'set_capt_course'
                 },
                 ['prepare_fo_ian_source'] = {
+                    branch = function() return 'prepare_ian_source' end,
+                    nextStep = 'set_capt_course'
+                },
+                ['prepare_ian_source'] = {
                     skipIf = function(loop)
                         return not P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop))
-                            or P.getIanReceiverPreparation(def.MMRFO) == nil
+                            or P.getIanReceiverPreparation(P.getIanRelevantReceiver()) == nil
                     end,
                     check = function()
-                        local tune = P.getIanReceiverPreparation(def.MMRFO)
+                        local tune = P.getIanReceiverPreparation(P.getIanRelevantReceiver())
                         return tune and tune.ready or false
                     end,
                     action = function(loop)
                         if P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop)) then
-                            P.prepareIanReceiver(def.MMRFO)
+                            P.prepareIanReceiver(P.getIanRelevantReceiver())
                         end
                     end,
-                    advice = function() return P.ianReceiverAdvice(def.MMRFO) end,
-                    confirm = "Copilot N A V source checked for I A N",
+                    advice = function() return P.ianReceiverAdvice(P.getIanRelevantReceiver()) end,
+                    confirm = function()
+                        local side = P.getIanRelevantReceiver()
+                        if not side then return false end
+                        return (side == def.MMRCAPTAIN and "Captain" or "Copilot")
+                            .. " N A V source checked for I A N"
+                    end,
                     nextStep = 'set_capt_course'
                 },
                 ['set_capt_course'] = {
