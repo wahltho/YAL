@@ -1,5 +1,5 @@
 # Yet Another Linda (YAL)
-**Version 4.8b4** (beta channel)
+**Version 4.8** (stable channel)
 
 *(C) WAHLTHO 2023-2026*
 
@@ -17,7 +17,7 @@ written permission. Bundled third-party components remain subject to their own
 licenses, including `SASL-LICENSE.txt`.
 
 ## Installation
-1. Copy the main `YAL` folder into `X-Plane/Resources/plugins/`.
+1. Install through the X-Plane 737NG Maintenance Toolkit or SkunkCrafts Updater, or copy the `YAL` folder from the official full-install ZIP into `X-Plane/Resources/plugins/`.
 2. Start X-Plane.
 3. Configure YAL via `Plugins -> Yet Another Linda -> Settings`.
 
@@ -33,15 +33,16 @@ X-Plane.org support-page link or the YAL Discord invite to the clipboard.
 For technical issues, include X-Plane `Log.txt` and YAL `SASLLog.txt`.
 
 ## Optional: Skunkcrafts Beta Channel
-1. Copy `skunkcrafts_updater_beta.cfg` into the aircraft directory that contains the Zibo aircraft.
+1. Keep both supplied updater configs in `X-Plane/Resources/plugins/YAL/`.
 2. Start X-Plane, open Skunkcrafts Updater and refresh.
 3. In the YAL settings window enable `Show beta updates`.
 4. Run the `YAL Beta` updater entry to install prerelease builds from the beta/RC feed.
 5. To return to stable builds, disable `Show beta updates` and use the normal updater entry again.
 
 ## Requirements
-- X-Plane 11 or 12
-- Primary support target: Zibo B737-800
+- X-Plane 12 (Windows, macOS Intel/Apple Silicon, Linux)
+- Zibo B737-800 or LevelUp 737NG
+- X-Plane 11 users must remain on the legacy YAL 2.5 release.
 - Linux: the bundled SASL runtime requires the system `libX11.so.6` library.
 - Optional: X-Camera
 - Optional: BetterPushback
@@ -57,12 +58,26 @@ YAL automates or advises normal cockpit flows for the Zibo 737 and provides addi
 - Weather, METAR and runway/RVR related assistance
 - Optional update checks for YAL and Zibo
 
-## Changes in 4.8b4
-- Bundled SASL Free runtime updated to 3.23.2.
+## Changes in 4.8
+- Stable release incorporating the 4.8 beta series and subsequent fixes.
+- Bundled SASL Free runtime updated to 3.23.3.
 - Fixed XPLM library loading on hardened macOS hosts, including X-Plane 12.4.4 beta.
-- Before Taxi and Before Takeoff stop on a takeoff roll only when the aircraft is on the departure runway, not during fast taxiing.
+- Improved approach preparation, IAN receiver selection, supporting VOR/DME and EFIS checks, and approach-course handling.
+- Improved takeoff-data rechecks, transition-altitude/level checks, APU startup advice, turnaround flows and procedure lifecycle handling.
+- Stabilized engine/wing anti-ice episodes and deferred routine landing-phase actions until After Landing starts.
+- Fixed competing procedure views that could repeatedly switch between MCP/EFIS and overhead.
+- Hardened Pause-at-TOD monitoring, route warnings, cruise-altitude reminders and inflight reload recovery.
+- Improved taxi guidance and optional Auto-Unicom integration, including hold, arrival and altitude-milestone handling.
+- Added optional Departure NAV Setup, VNAV descent-table maintenance, update/maintenance and support windows.
+- Removed the optional custom performance calculation; flap/VREF/autobrake preparation uses the standard path.
+- Added full-install release manifests for the X-Plane 737NG Maintenance Toolkit.
 
-## Main Features in the 4.8 Beta Build
+**Updating from 4.7 or an older 4.8 beta:** this release includes native SASL
+plugin changes. Use MTK, SkunkCrafts or the complete ZIP and restart X-Plane.
+The running in-plugin updater cannot install these native changes. Keep your
+existing configuration and `data/output` user data.
+
+## Main Features in 4.8
 - Extended taxi map and taxi routing:
   - ARR/DEP planning
   - scenery/global apt source switching

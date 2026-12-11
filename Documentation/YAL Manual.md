@@ -1,15 +1,18 @@
 # Yet Another Linda (YAL) for Zibo Mod - User Manual
-Version 4.8b4
+Version 4.8
 (C) WAHLTHO 2023-2026
 VIRTUAL COPILOT PLUGIN FOR ZIBO MOD 738
 
 ## 1. Installation & Requirements
 **Installation**
-1. Copy the main YAL folder into your X-Plane 11/12 `Resources/plugins` folder.
+1. Install through the X-Plane 737NG Maintenance Toolkit or SkunkCrafts Updater, or copy the YAL folder from the official full-install ZIP into your X-Plane 12 `Resources/plugins` folder.
 2. Launch X-Plane and configure YAL via the settings window at `Plugins -> Yet Another Linda -> Settings`.
 
 Install native SASL plugin updates with X-Plane closed, then restart X-Plane.
 The internal YAL updater does not install native plugin changes.
+YAL 4.8 includes SASL Free 3.23.3. Updates from 4.7 and older 4.8 beta versions
+therefore require MTK, SkunkCrafts or the complete ZIP, followed by an X-Plane
+restart. Preserve your existing configuration and `data/output` user data.
 
 **Support**
 - Open `Plugins -> Yet Another Linda -> Support` to copy the official X-Plane.org support-page link or the YAL Discord invite to the clipboard.
@@ -18,7 +21,7 @@ The internal YAL updater does not install native plugin changes.
 - For technical issues, include X-Plane `Log.txt` and YAL `SASLLog.txt`.
 
 **Requirements**
-- X-Plane 11 or 12 (Windows, Mac/Intel/Arm, Linux)
+- X-Plane 12 (Windows, Mac/Intel/Arm, Linux). X-Plane 11 users must remain on legacy YAL 2.5.
 - Primary support target: B737-800 by Zibo
 - Linux: the bundled SASL runtime requires the system `libX11.so.6` library.
 - Optional: X-Camera plugin (will be detected automatically)
