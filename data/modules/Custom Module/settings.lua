@@ -11,6 +11,7 @@ local settingsDefinition = {
     [def.CONFIGVOICEREADBACK] = { dvalue = 1 , type = "number", min = 0, max = 1 },
     [def.CONFIGAUTOFUNCTIONS] = { dvalue = 1 , type = "number", min = 0, max = 1 },
     [def.CONFIGFMCAUTOMATION] = { dvalue = 1 , type = "number", min = 0, max = 1 },
+    [def.CONFIGDEPARTURENAVSETUP] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGHEADINGSYNCINTERVAL] = { dvalue = 0 , type = "number", min = 0, max = 9999 },
     [def.CONFIGVOICEADVICEONLY] = { dvalue = 1 , type = "number", min = 0, max = 1 },
     [def.CONFIGVOICEADVICEREPEATSKIP] = { dvalue = 1 , type = "number", min = 0, max = 10 },
@@ -18,7 +19,6 @@ local settingsDefinition = {
     [def.CONFIGTRIMADVICEPOPUP] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGAUTOFUELING] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGHOPPIEID] = { dvalue = "" , type = "string", minLen = 0, maxLen = 16 },
-    [def.CONFIGCUSTOMAPPROACHCALC] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGBPBINTEGRATION] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGYANSHINTEGRATION] = { dvalue = 0 , type = "number", min = 0, max = 1 },
 
@@ -73,6 +73,7 @@ local settingsDefinition = {
     [def.CONFIGAUTOUPDATECHECK] = { dvalue = 1 , type = "number", min = 0, max = 1 },
     [def.CONFIGIGNOREDYALUPDATEVERSION] = { dvalue = "" , type = "string", minLen = 0, maxLen = 32 },
     [def.CONFIGIGNOREDZIBOUPDATEVERSION] = { dvalue = "" , type = "string", minLen = 0, maxLen = 32 },
+    [def.CONFIGIGNOREDVNAVTABLEPACKAGE] = { dvalue = "" , type = "string", minLen = 0, maxLen = 160 },
     [def.CONFIGJITLUAON] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGZIBOISMODDED] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGDEBUGOVERLAY] = { dvalue = 0 , type = "number", min = 0, max = 1 },
@@ -86,6 +87,7 @@ local settingsDefinition = {
     [def.CONFIGAUTORESTARTDEV] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGGEARPROTECTION] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGIVAOAUTOUNICOM] = { dvalue = 0 , type = "number", min = 0, max = 1 },
+    [def.CONFIGTODPAUSEGUARD] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGTRIMADVICEPOPUPX] = { dvalue = -1 , type = "number", min = -10000, max = 20000 },
     [def.CONFIGTRIMADVICEPOPUPY] = { dvalue = -1 , type = "number", min = -10000, max = 20000 },
 
@@ -184,6 +186,11 @@ local function checkSettings(tableTocheck)
         return defaultSettings, true
     end
     local result = false
+    -- Remove the retired custom performance-calculation option from existing preferences.
+    if tableTocheck.CUSTOMAPPROACHCALC ~= nil then
+        tableTocheck.CUSTOMAPPROACHCALC = nil
+        result = true
+    end
     for k, v in pairs(settingsDefinition) do
         local defn = settingsDefinition[k]
         if k == def.CONFIGSAVENUMBER then
@@ -208,7 +215,13 @@ local function checkSettings(tableTocheck)
             end
         elseif defn.type == "string" then
             local val = tableTocheck[k]
-            if type(val) ~= "string" then
+            if type(val) == "number" and k == def.CONFIGIGNOREDYALUPDATEVERSION then
+                tableTocheck[k] = "yal@" .. tostring(val)
+                result = true
+            elseif type(val) == "number" and k == def.CONFIGIGNOREDZIBOUPDATEVERSION then
+                tableTocheck[k] = "zibo@" .. tostring(val)
+                result = true
+            elseif type(val) ~= "string" then
                 sasl.logDebug("key: " .. k .. " missing or incorrect, setting value to default: " .. tostring(defn.dvalue))
                 tableTocheck[k] = defn.dvalue
                 result = true

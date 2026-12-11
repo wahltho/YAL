@@ -48,7 +48,7 @@ function P.mmrCopyActToStby(side)
     set(stbyModeRef, actMode)
     local digits = P.mmrBuildDigits(actValue)
     if stbyArrGeneric then set(stbyArrGeneric, digits) end
-    if actMode == def.MMRILS or actMode == def.MMRLOC then
+    if actMode == def.MMRILS then
         if stbyArrILS then set(stbyArrILS, digits) end
         if stbyArrILS2 then set(stbyArrILS2, digits) end
     elseif actMode == def.MMRGLS or actMode == def.MMRLPV then
@@ -57,6 +57,33 @@ function P.mmrCopyActToStby(side)
         if stbyArrVOR then set(stbyArrVOR, digits) end
         if stbyArrVOR2 then set(stbyArrVOR2, digits) end
     end
+end
+
+function P.tuneScatMmr(side, channel)
+    local yal = _G.yal
+    if not yal or not yal.mmrinstalled or get(yal.mmrinstalled) ~= def.ON then return false end
+    local value = tonumber(channel)
+    if not value or value < 1000 or value > 9999 or value % 1 ~= 0 then return false end
+    local prefix = "laminar/B738/push_button/mmr" .. (side == def.MMRCAPTAIN and "1_" or "2_")
+    local digits = string.format("%05d", value)
+    -- SCAT receiver authority is established by keypad entry and ACT/STBY,
+    -- not by writing the active channel DataRef.
+    for _, suffix in ipairs({ "mode_up", "clr", "act_stby",
+        digits:sub(1, 1), digits:sub(2, 2), digits:sub(3, 3), digits:sub(4, 4), digits:sub(5, 5) }) do
+        if not sasl.findCommand(prefix .. suffix) then return false end
+    end
+    local modeRef = side == def.MMRCAPTAIN and yal.mmrcptstdbymode or yal.mmrfostdbymode
+    for _ = 1, 2 do
+        if (tonumber(get(modeRef)) or 0) >= def.MMRGLS then break end
+        P.command_once(prefix .. "mode_up")
+    end
+    if (tonumber(get(modeRef)) or 0) < def.MMRGLS then return false end
+    for _ = 1, 5 do P.command_once(prefix .. "clr") end
+    for i = 1, 5 do P.command_once(prefix .. digits:sub(i, i)) end
+    P.command_once(prefix .. "act_stby")
+    local mode = side == def.MMRCAPTAIN and yal.mmrcptactmode or yal.mmrfoactmode
+    local active = side == def.MMRCAPTAIN and yal.mmrcptactvalue or yal.mmrfoactvalue
+    return get(mode) == def.MMRGLS and get(active) == value
 end
 
 local function parse_version_string(str)
@@ -166,9 +193,9 @@ P.cifpLegacySourcePathCache = P.cifpLegacySourcePathCache or {}
 
 local ffi = require("ffi")
 local xplm_lib = {
-    Linux = "Resources/plugins/XPLM_64.so",
+    Linux = def.XPRESSOURCESPATH .. "plugins/XPLM_64.so",
     Windows = "XPLM_64",
-    OSX = "Resources/plugins/XPLM.framework/XPLM"
+    OSX = def.XPRESSOURCESPATH .. "plugins/XPLM.framework/XPLM"
 }
 local xplm = ffi.load(xplm_lib[ffi.os])
 
@@ -928,6 +955,8 @@ local function speak_sink_result_name(code)
     if code == 4 then return "rejected_duplicate" end
     if code == 5 then return "accepted_replaced" end
     if code == 6 then return "rejected_queue_full" end
+    if code == 7 then return "rejected_managed_identity" end
+    if code == 8 then return "rejected_managed_unavailable" end
     return "none"
 end
 
@@ -950,6 +979,10 @@ local function log_speak_sink_drop(reason, text, message_key)
 end
 
 function P.speak(text, priority, message_key, policy)
+    -- Managed speech must never escape into an unrecallable fallback.
+    if tonumber(policy) == 3 then
+        return P.speakConditional(text, priority, message_key, "managed")
+    end
     if P.speakViaZiboSink then
         local ok, reason = P.speakViaZiboSink(text, priority, message_key, policy)
         if ok then
@@ -996,6 +1029,45 @@ function P.configureSpeakStringSink(refs)
     end
 end
 
+function P.conditionalSpeakStringMode()
+    local sink = P.speakStringSink
+    if type(sink) ~= "table" or not sink.version or not isProperty(sink.version) then return "compat" end
+    local ok, version = pcall(get, sink.version)
+    -- v5 presence is fail-closed even if its managed handles are incomplete.
+    return ok and (tonumber(version) or 0) >= 5 and "managed" or "compat"
+end
+
+function P.managedSpeakStringSupported(requireNative)
+    local sink = P.speakStringSink
+    if type(sink) ~= "table" then return false end
+    for _, name in ipairs({ "version", "managed_capabilities", "request_text", "request_source_id",
+        "request_message_key", "request_priority", "request_policy", "request_seq",
+        "request_result_seq", "request_result_code", "control_scope", "control_source_id",
+        "control_message_key", "control_seq", "control_result_seq", "control_result_code",
+        "control_removed_count" }) do
+        if not sink[name] or not isProperty(sink[name]) then return false end
+    end
+    local okVersion, version = pcall(get, sink.version)
+    local okCaps, caps = pcall(get, sink.managed_capabilities)
+    caps = okCaps and tonumber(caps) or 0
+    return okVersion and (tonumber(version) or 0) >= 5 and caps % 2 == 1
+        and (not requireNative or math.floor(caps / 2) % 2 == 1)
+end
+
+function P.speakConditional(text, priority, message_key, mode)
+    if mode == "managed" then
+        local accepted, reason = false, "managed_unavailable"
+        if P.managedSpeakStringSupported(true) then
+            accepted, reason = P.speakViaZiboSink(text, priority, message_key, 3)
+        end
+        if not accepted then log_speak_sink_drop(reason, text, message_key) end
+        return accepted, reason
+    end
+    -- Preserve the existing, explicitly limited, legacy fallback and its activation latch.
+    P.speak(text, priority, message_key, 2)
+    return true, "compatibility_no_backend_recall"
+end
+
 function P.isSpeakStringSinkActive()
     local sink = P.speakStringSink
     if type(sink) ~= "table" or not sink.version or not isProperty(sink.version) then
@@ -1021,6 +1093,10 @@ function P.speakViaZiboSink(text, priority, message_key, policy)
     local ok, version = pcall(get, sink.version)
     if not ok or (tonumber(version) or 0) < 1 then
         return false, "sink_version_unavailable"
+    end
+    local managed = tonumber(policy) == 3
+    if managed and (not P.managedSpeakStringSupported(true) or tostring(message_key or "") == "") then
+        return false, "managed_unavailable"
     end
 
     local speechText = tostring(text or "")
@@ -1072,7 +1148,7 @@ function P.speakViaZiboSink(text, priority, message_key, policy)
     end
 
     local requestSeq = P.speakStringSinkSeq
-    if sink.accepted_seq and isProperty(sink.accepted_seq) then
+    if not managed and sink.accepted_seq and isProperty(sink.accepted_seq) then
         local acceptedSeq = nil
         ok, acceptedSeq = pcall(get, sink.accepted_seq)
         if ok and tonumber(acceptedSeq) == requestSeq then
@@ -1094,10 +1170,11 @@ function P.speakViaZiboSink(text, priority, message_key, policy)
         end
     end
 
+    if managed then return false, "managed_result_mismatch" end
     return true
 end
 
-function P.clearSpeakStringSink(message_key)
+function P.clearSpeakStringSink(message_key, scope)
     local sink = P.speakStringSink
     if type(sink) ~= "table" then
         return false
@@ -1113,9 +1190,25 @@ function P.clearSpeakStringSink(message_key)
     if not ok or (tonumber(version) or 0) < 4 then
         return false
     end
+    scope = tonumber(scope) or 0
+    -- Cancellation does not require native availability (capability bit 1).
+    if scope == 1 then
+        if (tonumber(version) or 0) < 5 then return false end
+        -- Control remains usable even after submission/native capability is lost.
+        for _, name in ipairs({ "control_scope", "control_source_id", "control_message_key",
+            "control_seq", "control_result_seq", "control_result_code", "control_removed_count" }) do
+            if not sink[name] or not isProperty(sink[name]) then return false end
+        end
+    end
 
     if not write_sink_string(sink.control_source_id, "YAL") then return false end
     if not write_sink_string(sink.control_message_key, tostring(message_key or "")) then return false end
+    if (tonumber(version) or 0) >= 5 then
+        if not sink.control_scope or not isProperty(sink.control_scope) then return false end
+        if not pcall(set, sink.control_scope, scope) then return false end
+    elseif scope ~= 0 then
+        return false
+    end
 
     P.speakStringSinkControlSeq = (tonumber(P.speakStringSinkControlSeq) or 0) + 1
     if P.speakStringSinkControlSeq > 2147480000 then
@@ -1123,6 +1216,14 @@ function P.clearSpeakStringSink(message_key)
     end
 
     ok = pcall(set, sink.control_seq, P.speakStringSinkControlSeq)
+    if scope == 1 then
+        if not ok then return false end
+        local okSeq, resultSeq = pcall(get, sink.control_result_seq)
+        local okCode, resultCode = pcall(get, sink.control_result_code)
+        local okCount, removed = pcall(get, sink.control_removed_count)
+        return okSeq and tonumber(resultSeq) == P.speakStringSinkControlSeq
+            and okCode and tonumber(resultCode) == 1 and okCount and tonumber(removed) ~= nil
+    end
     return ok == true
 end
 
@@ -3482,42 +3583,6 @@ function P.formatWindSpeechSummary(metar, latpos, lonpos)
 end
 
 --------------------------------------------------------------------------------------------------------------
-function P.calculateAirDensity(weatherData)
-    local SPECIFIC_GAS_CONSTANT_DRY_AIR = 287.05
-    
-    if not (weatherData and weatherData.pressure and weatherData.pressure.qnh_hpa and
-            weatherData.temperature and weatherData.temperature.value ~= nil) then
-        return 1.225
-    end
-
-    local pressureHPa = weatherData.pressure.qnh_hpa
-    local temperatureKelvin = weatherData.temperature.value + 273.15
-
-    local airDensity = (pressureHPa * 100) / (SPECIFIC_GAS_CONSTANT_DRY_AIR * temperatureKelvin)
-
-    return airDensity
-end
-
---------------------------------------------------------------------------------------------------------------
-function P.calculateDensityAltitude(fieldElevationMeters, temperatureCelsius, pressureHPa)
-    local STANDARD_PRESSURE_HPA = 1013.25
-    local STANDARD_TEMPERATURE_CELSIUS = 15
-    local METERS_TO_FEET = 3.28084
-
-    local fieldElevationFt = fieldElevationMeters * METERS_TO_FEET
-
-    if type(fieldElevationFt) ~= "number" or type(temperatureCelsius) ~= "number" or type(pressureHPa) ~= "number" then
-        return 0
-    end
-
-    local temperatureDeviation = temperatureCelsius - STANDARD_TEMPERATURE_CELSIUS
-    local pressureAltitude = fieldElevationFt + (STANDARD_PRESSURE_HPA - pressureHPa) * 30
-
-    local densityAltitude = pressureAltitude + (temperatureDeviation * 120)
-    return densityAltitude
-end
-
---------------------------------------------------------------------------------------------------------------
 function P.calculateWindComponents(windDirectionDegrees, runwayHeadingDegrees, windSpeedKnots)
     if type(windDirectionDegrees) ~= "number" or type(runwayHeadingDegrees) ~= "number" or type(windSpeedKnots) ~= "number" then
         return 0, 0 -- Return zero for invalid inputs
@@ -3549,31 +3614,6 @@ function P.calculateWindComponents(windDirectionDegrees, runwayHeadingDegrees, w
 end
 
 --------------------------------------------------------------------------------------------------------------
-function P.calculateStallSpeed(weightKg, weatherData, flapsSetting)
-    local GRAVITY = 9.80665
-    local WING_AREA_737 = 124.6
-    local METER_PER_SECOND_TO_KNOTS = 1.94384
-    
-    local MAX_LIFT_COEFFICIENT_VALUES = {
-        [0] = 1.6, [1] = 1.7, [5] = 1.8, [10] = 2.0,
-        [15] = 2.2, [20] = 2.4, [25] = 2.6, [30] = 2.8, [40] = 3.0
-    }
-    local DEFAULT_MAX_LIFT_COEFFICIENT = 2.5
-
-    local maxLiftCoefficient = MAX_LIFT_COEFFICIENT_VALUES[flapsSetting] or DEFAULT_MAX_LIFT_COEFFICIENT
-    local airDensity = P.calculateAirDensity(weatherData)
-
-    if airDensity <= 0 or maxLiftCoefficient <= 0 or WING_AREA_737 <= 0 or weightKg <= 0 then
-        return 0
-    end
-
-    local stallSpeedMps = math.sqrt((2 * weightKg * GRAVITY) / (airDensity * WING_AREA_737 * maxLiftCoefficient))
-    local stallSpeedKnots = stallSpeedMps * METER_PER_SECOND_TO_KNOTS
-
-    return stallSpeedKnots
-end
-
---------------------------------------------------------------------------------------------------------------
 local function toNumber(value, default)
     if value == nil then
         return default
@@ -3601,303 +3641,6 @@ local function toNumber(value, default)
 
     local num = tonumber(value)
     return num or default
-end
-
-local function normalizeWeatherCode(entry)
-    if type(entry) == "table" then
-        if entry.code then
-            return tostring(entry.code):upper()
-        end
-        local parts = {}
-        if entry.intensity and entry.intensity ~= "" then
-            table.insert(parts, tostring(entry.intensity))
-        end
-        if entry.descriptor and entry.descriptor ~= "" then
-            table.insert(parts, tostring(entry.descriptor))
-        end
-        if entry.phenomenon and entry.phenomenon ~= "" then
-            table.insert(parts, tostring(entry.phenomenon))
-        end
-        if #parts > 0 then
-            return table.concat(parts):upper()
-        end
-    elseif type(entry) == "string" then
-        return entry:upper()
-    end
-    return nil
-end
-
-local function weatherListHasPhenomenon(weatherList, targets)
-    if type(weatherList) ~= "table" or #weatherList == 0 then
-        return false
-    end
-    for _, entry in ipairs(weatherList) do
-        local code = normalizeWeatherCode(entry)
-        if code then
-            for _, needle in ipairs(targets) do
-                if code:find(needle, 1, true) then
-                    return true
-                end
-            end
-        end
-    end
-    return false
-end
-
-function P.determineTakeoffFlapsSetting(totalweightkgs, deprwylen, deprwyheading, elevation, metar, baseFlaps)
-    local baseFlapsNum = toNumber(baseFlaps, 5)
-    if baseFlapsNum <= 0 then
-        baseFlapsNum = 5
-    end
-    local STANDARD_TAKEOFF_FLAPS = baseFlapsNum
-    local TAKEOFF_WEIGHT_THRESHOLD_HIGH = 65000
-    local TAKEOFF_WEIGHT_THRESHOLD_VERY_HIGH = 70000
-
-    local TAKEOFF_RUNWAY_LENGTH_SHORT_THRESHOLD = 2000
-    local TAKEOFF_RUNWAY_LENGTH_VERY_SHORT_THRESHOLD = 1600
-
-    local TAKEOFF_DENSITY_ALTITUDE_THRESHOLD_HIGH = 3000
-
-    local TAKEOFF_TAILWIND_CONSIDERATION_THRESHOLD = 5
-    -- local TAKEOFF_WET_RUNWAY_PENALTY_FLAPS = 1 -- Not currently used directly, logic adds flap step
-
-    local totalWeightKg = toNumber(totalweightkgs, 0)
-    local runwayLengthMeters = toNumber(deprwylen, 0)
-    local runwayHeading = toNumber(deprwyheading, 0)
-    local airportElevationMeters = toNumber(elevation, 0)
-
-    P.logInfoTS(string.format("determineTakeoffFlapsSetting: inputs weight=%.0f kg, rwyLen=%.0f m, rwyHdg=%s, elev=%.0f m, baseFlaps=%s",
-        totalWeightKg, runwayLengthMeters, tostring(runwayHeading), airportElevationMeters, tostring(baseFlaps)))
-
-    if totalWeightKg <= 0 or runwayLengthMeters <= 0 then
-        P.logInfoTS("determineTakeoffFlapsSetting: Invalid input parameters (weight, length, elevation, heading), returning default flaps " .. STANDARD_TAKEOFF_FLAPS)
-        return STANDARD_TAKEOFF_FLAPS
-    end
-
-    local weatherData = (metar and metar.decodedmetar) or {}
-    local windInfo = weatherData.wind or {}
-    local rawWindDirection = toNumber(windInfo.direction, nil)
-    if rawWindDirection == nil and type(windInfo.direction) == "string" then
-        local dirStr = windInfo.direction:upper()
-        if dirStr ~= "" and dirStr ~= "VRB" then
-            rawWindDirection = toNumber(dirStr, nil)
-        end
-    end
-    local windSpeed = toNumber(windInfo.speed, 0)
-    if windSpeed < 0 then windSpeed = 0 end
-
-    local temperatureC = toNumber(weatherData.temperature and weatherData.temperature.value, 15)
-    local qnhHpa = toNumber(weatherData.pressure and weatherData.pressure.qnh_hpa, 1013.25)
-
-    -- Determine if runway is likely wet/contaminated
-    local isRunwayWet = weatherListHasPhenomenon(weatherData.weather, {"RA", "DZ", "SN", "FZ", "TS"})
-    if not isRunwayWet and temperatureC < 1 then
-        isRunwayWet = true
-    end
-    if isRunwayWet then sasl.logDebug("determineTakeoffFlapsSetting: Runway considered wet/contaminated based on METAR.") end
-
-    -- Start with FMC/Zibo base flaps if provided, else standard
-    local recommendedFlaps = STANDARD_TAKEOFF_FLAPS
-
-    -- Calculate wind components (using magnetic)
-    local headwindComponent = 0
-    local crosswindComponent = 0 -- Although not used, calculate for completeness
-    if rawWindDirection and windSpeed > 0 and runwayHeading ~= nil then -- Only calculate if wind is numeric and has speed
-        -- Get magnetic variation
-        local magnetic_variation = 0
-        local metarLat = toNumber(metar and metar.latitude, nil)
-        local metarLon = toNumber(metar and metar.longitude, nil)
-        if metarLat and metarLon then
-            magnetic_variation = sasl.getMagneticVariation(metarLat, metarLon) or 0
-        end
-
-        -- Correct wind direction to magnetic
-        local magneticWindDirection = (rawWindDirection - magnetic_variation + 360) % 360
-
-        -- Calculate components using MAGNETIC wind and MAGNETIC runway heading
-        headwindComponent, crosswindComponent = P.calculateWindComponents(
-            magneticWindDirection,
-            runwayHeading,
-            windSpeed
-        )
-
-        sasl.logDebug(string.format("Takeoff Flaps Calc: TrueWind=%s@%dkt, MagVar=%.1f, MagWind=%03d@%dkt, RwyHdg=%d -> Headwind=%.1f kt, Crosswind=%.1f kt",
-                        tostring(rawWindDirection), windSpeed, magnetic_variation, math.floor(magneticWindDirection+0.5), windSpeed, runwayHeading, headwindComponent, crosswindComponent))
-    else
-         sasl.logDebug("Takeoff Flaps Calc: Wind is VRB, Calm, or direction not numeric. Using 0 for components.")
-    end
-
-    -- Adjust flaps based on weight
-    if totalWeightKg > TAKEOFF_WEIGHT_THRESHOLD_VERY_HIGH then
-        recommendedFlaps = 15
-        sasl.logDebug("Takeoff Flaps Calc: Weight > VERY_HIGH threshold -> Base flaps 15")
-    elseif totalWeightKg > TAKEOFF_WEIGHT_THRESHOLD_HIGH then
-        recommendedFlaps = math.max(recommendedFlaps, 10)
-        sasl.logDebug("Takeoff Flaps Calc: Weight > HIGH threshold -> Base flaps increased to " .. recommendedFlaps)
-    end
-
-    -- Adjust flaps based on runway length
-    if runwayLengthMeters < TAKEOFF_RUNWAY_LENGTH_VERY_SHORT_THRESHOLD then
-        recommendedFlaps = math.max(recommendedFlaps, 15)
-        sasl.logDebug("Takeoff Flaps Calc: Runway < VERY_SHORT threshold -> Flaps increased to " .. recommendedFlaps)
-    elseif runwayLengthMeters < TAKEOFF_RUNWAY_LENGTH_SHORT_THRESHOLD then
-        recommendedFlaps = math.max(recommendedFlaps, 10)
-        sasl.logDebug("Takeoff Flaps Calc: Runway < SHORT threshold -> Flaps increased to " .. recommendedFlaps)
-    end
-
-    -- Adjust flaps based on density altitude
-    local densityAltitudeFeet = P.calculateDensityAltitude(
-        airportElevationMeters,
-        temperatureC,
-        qnhHpa
-    )
-    sasl.logDebug(string.format("Takeoff Flaps Calc: Density Altitude calculated: %.0f ft", densityAltitudeFeet))
-    if densityAltitudeFeet > TAKEOFF_DENSITY_ALTITUDE_THRESHOLD_HIGH then -- Threshold in feet
-        recommendedFlaps = math.max(recommendedFlaps, 10)
-        sasl.logDebug("Takeoff Flaps Calc: Density Altitude > HIGH threshold -> Flaps increased to " .. recommendedFlaps)
-    end
-
-    -- Adjust flaps for tailwind
-    if headwindComponent < -TAKEOFF_TAILWIND_CONSIDERATION_THRESHOLD then
-        recommendedFlaps = math.max(recommendedFlaps, 10)
-        sasl.logDebug("Takeoff Flaps Calc: Tailwind > Threshold -> Flaps increased to " .. recommendedFlaps)
-    end
-
-    -- Adjust flaps for wet runway (increase by one step)
-    if isRunwayWet then
-        if recommendedFlaps == 5 then
-            recommendedFlaps = 10
-            sasl.logDebug("Takeoff Flaps Calc: Wet runway -> Flaps increased from 5 to 10")
-        elseif recommendedFlaps == 10 then
-            recommendedFlaps = 15
-            sasl.logDebug("Takeoff Flaps Calc: Wet runway -> Flaps increased from 10 to 15")
-        elseif recommendedFlaps == 15 then
-             sasl.logDebug("Takeoff Flaps Calc: Wet runway -> Flaps already 15, no change.")
-             -- Consider if Flaps 25 might be needed in extreme cases (short, wet, heavy, high DA) - outside simple logic
-        end
-    end
-
-    -- Crosswind consideration: keep flaps lower for strong crosswind
-    if math.abs(crosswindComponent) > 20 then
-        recommendedFlaps = math.min(recommendedFlaps, 5)
-        sasl.logDebug("Takeoff Flaps Calc: Strong crosswind -> Limiting flaps to 5")
-    end
-
-    -- Final constraints (ensure flaps are 5, 10, or 15)
-    -- Clamp to max 15 first
-    if recommendedFlaps > 15 then
-        recommendedFlaps = 15
-    end
-    -- Then ensure it's one of the discrete steps
-    if recommendedFlaps < 10 and recommendedFlaps > 5 then
-        recommendedFlaps = 10 -- Round up between 5 and 10
-    elseif recommendedFlaps < 5 then
-         recommendedFlaps = 5 -- Minimum is 5
-    elseif recommendedFlaps > 10 and recommendedFlaps < 15 then
-         recommendedFlaps = 15 -- Round up between 10 and 15
-    end
-
-    P.logInfoTS("determineTakeoffFlapsSetting: Recommended flaps setting: " .. recommendedFlaps)
-    return recommendedFlaps
-end
-
---------------------------------------------------------------------------------------------------------------
-function P.calcappflapsvref(totalweightkgs, desrwylen, desrwyheading, baseVref, metar, baseFlaps)
-
-    local totalWeightKg = toNumber(totalweightkgs, 0)
-    local runwayLengthMeters = toNumber(desrwylen, 0)
-    local runwayHeading = toNumber(desrwyheading, 0)
-    local targetFlaps = toNumber(baseFlaps, 30)
-    local targetVref = toNumber(baseVref, 0)
-
-    if targetVref <= 0 then
-        -- fallback
-        targetVref = 140
-    end
-
-    if totalWeightKg <= 0 or runwayLengthMeters <= 0 then
-        P.logInfoTS("calcappflapsvref: Invalid input parameters, returning base " .. tostring(targetFlaps) .. "/" .. tostring(targetVref))
-        return targetFlaps, targetVref
-    end
-
-    local weatherData = (metar and metar.decodedmetar) or {}
-    local windInfo = weatherData.wind or {}
-    local rawWindDirection = toNumber(windInfo.direction, nil)
-    if rawWindDirection == nil and type(windInfo.direction) == "string" then
-        local dirStr = windInfo.direction:upper()
-        if dirStr ~= "" and dirStr ~= "VRB" then
-            rawWindDirection = toNumber(dirStr, nil)
-        end
-    end
-    local windSpeed = toNumber(windInfo.speed, 0)
-    if windSpeed < 0 then windSpeed = 0 end
-    weatherData.wind = weatherData.wind or {}
-    weatherData.wind.speed = windSpeed
-
-    local headwindComponent = 0
-    local crosswindKnots = 0
-    local tailwindKnots = 0
-    if rawWindDirection and windSpeed > 0 and runwayHeading ~= nil then
-        local magnetic_variation = 0
-        local metarLat = toNumber(metar and metar.latitude, nil)
-        local metarLon = toNumber(metar and metar.longitude, nil)
-        if metarLat and metarLon then
-            magnetic_variation = sasl.getMagneticVariation(metarLat, metarLon) or 0
-        end
-
-        local magneticWindDirection = (rawWindDirection - magnetic_variation + 360) % 360
-        headwindComponent, crosswindKnots = P.calculateWindComponents(
-            magneticWindDirection,
-            runwayHeading,
-            windSpeed
-        )
-        tailwindKnots = math.max(-headwindComponent, 0)
-        sasl.logDebug(string.format("App Flaps Calc: TrueWind=%s@%dkt, MagVar=%.1f, MagWind=%03d@%dkt, RwyHdg=%d -> Headwind=%.1f kt, Crosswind=%.1f kt",
-                        tostring(rawWindDirection), windSpeed, magnetic_variation, math.floor(magneticWindDirection+0.5), windSpeed, runwayHeading, headwindComponent, crosswindKnots))
-    else
-        sasl.logDebug("App Flaps Calc: Wind is VRB, Calm, or direction not numeric. Using 0 for components.")
-    end
-
-    local hasPrecip = weatherListHasPhenomenon(weatherData.weather, {"TS", "SN", "FZ", "RA", "DZ"})
-    local visibilityMeters = nil
-    if weatherData.visibility then
-        if type(weatherData.visibility) == "table" then
-            visibilityMeters = toNumber(weatherData.visibility.value, nil)
-        else
-            visibilityMeters = toNumber(weatherData.visibility, nil)
-        end
-    end
-    if not hasPrecip and visibilityMeters and visibilityMeters < 5000 then
-        hasPrecip = true
-        sasl.logDebug("App Flaps Calc: Treating low visibility as adverse condition.")
-    end
-
-    -- Custom adjustments: moderate deltas on top of FMC/Zibo baseline
-    local shortRunway = (runwayLengthMeters > 0 and runwayLengthMeters < 2000)
-    local crosswindMag = math.abs(crosswindKnots)
-
-    if shortRunway or hasPrecip or tailwindKnots > 5 then
-        targetFlaps = math.max(targetFlaps, 40)
-    end
-    if crosswindMag > 15 then
-        targetFlaps = math.min(targetFlaps, 30)
-    end
-
-    local vrefAdd = 0
-    if hasPrecip then vrefAdd = vrefAdd + 5 end
-    if crosswindMag > 15 then vrefAdd = vrefAdd + 5 end
-    if tailwindKnots > 5 then vrefAdd = vrefAdd + 5 end
-    if shortRunway then vrefAdd = vrefAdd + 2 end
-    vrefAdd = math.min(vrefAdd, 10)
-    targetVref = targetVref + vrefAdd
-
-    targetFlaps = math.floor(targetFlaps + 0.5)
-    targetVref = math.floor(targetVref + 0.5)
-
-    P.logInfoTS(string.format("calcappflapsvref: Base Flaps/Vref %s/%s -> Custom %d/%d (add %d kts, wx=%s, tail=%.1f, xwind=%.1f)",
-        tostring(baseFlaps), tostring(baseVref), targetFlaps, targetVref, vrefAdd, tostring(hasPrecip), tailwindKnots, crosswindKnots))
-
-    return targetFlaps, targetVref
 end
 
 --------------------------------------------------------------------------------------------------------------
@@ -3960,156 +3703,6 @@ function P.calculateApproachWindCorrection(runwayHeadingMag, metar)
 
     return math.floor(additive + 0.5)
 end
-
---------------------------------------------------------------------------------------------------------------
-function P.determineLandingFlapsSetting(runwayLengthMeters, tailwindKnots, crosswindKnots, isBadWeather, weightKg)
-    local LANDING_SHORT_RUNWAY_THRESHOLD = 2000
-    local LANDING_HIGH_TAILWIND_THRESHOLD = 5 -- Consider Flaps 40 if tailwind exceeds 5 kts
-    local LANDING_HIGH_CROSSWIND_THRESHOLD = 15
-    local LANDING_HIGH_WEIGHT_THRESHOLD = 55000 -- In Kg
-
-    local crosswindMagnitude = math.abs(crosswindKnots)
-    local tailwindMagnitude = math.max(tailwindKnots or 0, 0)
-
-    P.logInfoTS(string.format("determineLandingFlapsSetting: Inputs RwyLen=%.0f m, Tailwind=%.1f kts, XWind=%.1f kts (signed %.1f), BadWx=%s, Weight=%.0f kg",
-                   runwayLengthMeters, tailwindMagnitude, crosswindMagnitude, crosswindKnots, tostring(isBadWeather), weightKg))
-
-    local requiresFlaps40 =
-        (runwayLengthMeters > 0 and runwayLengthMeters < LANDING_SHORT_RUNWAY_THRESHOLD) or
-        (tailwindMagnitude > LANDING_HIGH_TAILWIND_THRESHOLD) or
-        isBadWeather or
-        (weightKg or 0) > LANDING_HIGH_WEIGHT_THRESHOLD
-
-    if crosswindMagnitude > LANDING_HIGH_CROSSWIND_THRESHOLD and not (runwayLengthMeters > 0 and runwayLengthMeters < LANDING_SHORT_RUNWAY_THRESHOLD) then
-        P.logInfoTS("determineLandingFlapsSetting: High crosswind detected - preferring Flaps 30 for controllability.")
-        return 30
-    end
-
-    if requiresFlaps40 then
-        P.logInfoTS("determineLandingFlapsSetting: Recommending Flaps 40 due to landing distance factors.")
-        return 40
-    end
-
-    P.logInfoTS("determineLandingFlapsSetting: Conditions nominal - recommending Flaps 30.")
-    return 30
-end
-
---------------------------------------------------------------------------------------------------------------
-function P.calculateVref(weightKg, flapsSetting, weatherData, crosswindKnots) -- Receives SIGNED crosswind
-    local VREF_STALL_SPEED_FACTOR = 1.37
-    local VREF_WIND_ADDITION = 5 -- Typically half the headwind + full gust increment, but 5 is a common simplification
-    local VREF_PRECIPITATION_ADDITION = 5
-    local VREF_CROSSWIND_THRESHOLD_FOR_ADDITION = 10 -- Example threshold (adjust as needed)
-    local VREF_CROSSWIND_ADDITION = 5           -- Example additive if crosswind > threshold
-    local LANDING_HIGH_WIND_THRESHOLD_FOR_VREF = 20
-
-
-    local stallSpeedKnots = P.calculateStallSpeed(weightKg, weatherData, flapsSetting)
-    local vrefKnots = stallSpeedKnots * VREF_STALL_SPEED_FACTOR
-
-    -- Additive for general wind speed (could refine to use headwind component if desired)
-    if weatherData.wind and weatherData.wind.speed and weatherData.wind.speed > LANDING_HIGH_WIND_THRESHOLD_FOR_VREF then -- Use the constant defined earlier
-        vrefKnots = vrefKnots + VREF_WIND_ADDITION
-        sasl.logDebug(string.format("Vref Calc: Added %d kts for high wind.", VREF_WIND_ADDITION))
-    end
-
-    -- Additive for precipitation
-    local hasPrecipitation = weatherListHasPhenomenon(weatherData.weather, {"RA", "SN", "DZ", "FZ", "GR", "GS"})
-    if hasPrecipitation then
-        vrefKnots = vrefKnots + VREF_PRECIPITATION_ADDITION
-        sasl.logDebug(string.format("Vref Calc: Added %d kts for precipitation.", VREF_PRECIPITATION_ADDITION))
-    end
-
-    -- *** KORRIGIERTER Crosswind Additive Check ***
-    local crosswindMagnitude = math.abs(crosswindKnots)
-    if crosswindMagnitude > VREF_CROSSWIND_THRESHOLD_FOR_ADDITION then -- Compare magnitude to threshold
-        vrefKnots = vrefKnots + VREF_CROSSWIND_ADDITION
-        sasl.logDebug(string.format("Vref Calc: Added %d kts for high crosswind (%.1f kts > %.0f kts).", VREF_CROSSWIND_ADDITION, crosswindMagnitude, VREF_CROSSWIND_THRESHOLD_FOR_ADDITION))
-    end
-    -- *** ENDE KORREKTUR ***
-
-    sasl.logDebug(string.format("Vref Calc: Stall=%.1f, Base Vref=%.1f, Final Vref=%.1f", stallSpeedKnots, stallSpeedKnots * VREF_STALL_SPEED_FACTOR, vrefKnots))
-    return vrefKnots
-end
-
---------------------------------------------------------------------------------------------------------------
-function P.calcautobrake(landingSpeed, totalweightkgs, desrwylen, metar, customAdjust)
-    local autobrakeSettings = {
-        {maxDeceleration = 1.5, setting = def.AUTOBRAKE1},
-        {maxDeceleration = 2.0, setting = def.AUTOBRAKE2},
-        {maxDeceleration = 3.0, setting = def.AUTOBRAKE3},
-        {maxDeceleration = 4.0, setting = def.AUTOBRAKEMAX}
-    }
-
-    local weatherData = metar.decodedmetar
-
-    -- Normalize inputs: speed in m/s, runway length in meters (convert if value looks like feet)
-    local landingSpeedMps = (tonumber(landingSpeed) or 0) * 0.514444
-    local runwayLengthMeters = tonumber(desrwylen) or 0
-    if runwayLengthMeters > 5000 then -- likely feet
-        runwayLengthMeters = runwayLengthMeters * 0.3048
-    end
-    if runwayLengthMeters <= 0 or landingSpeedMps <= 0 then
-        sasl.logDebug("calcautobrake: invalid inputs, fallback to Autobrake 2")
-        return def.AUTOBRAKE2
-    end
-
-    local requiredDeceleration = (landingSpeedMps ^ 2) / (2 * runwayLengthMeters)
-    local appliedMultiplier = 1
-
-    if ((P.fieldexists(weatherData, "weather") and ((P.containsvalue(weatherData.weather, "FZRA")) or (P.containsvalue(weatherData.weather, "FZDZ")) or (P.containsvalue(weatherData.weather, "FZFG"))))
-        or (P.fieldexists(weatherData, "temperature.value") and (weatherData.temperature.value < 1))) then
-        requiredDeceleration = requiredDeceleration * 1.5
-        appliedMultiplier = appliedMultiplier * 1.5
-    elseif (P.fieldexists(weatherData, "weather") and (P.containsvalue(weatherData.weather, "SN")))  then
-        requiredDeceleration = requiredDeceleration * 1.3
-        appliedMultiplier = appliedMultiplier * 1.3
-    elseif (P.fieldexists(weatherData, "weather") and (P.containsvalue(weatherData.weather, "RA"))) then
-        requiredDeceleration = requiredDeceleration * 1.2
-        appliedMultiplier = appliedMultiplier * 1.2
-    end
-
-    local weightFactor = totalweightkgs / 70000
-    requiredDeceleration = requiredDeceleration * weightFactor
-    appliedMultiplier = appliedMultiplier * weightFactor
-
-    if customAdjust and weatherData then
-        if P.containsvalue(weatherData.weather, "RA") or P.containsvalue(weatherData.weather, "SN") or P.containsvalue(weatherData.weather, "FZRA") then
-            requiredDeceleration = requiredDeceleration * 1.1
-            appliedMultiplier = appliedMultiplier * 1.1
-        end
-        if desrwylen > 0 and desrwylen < 1800 then
-            requiredDeceleration = requiredDeceleration * 1.05
-            appliedMultiplier = appliedMultiplier * 1.05
-        end
-    end
-
-    local chosenSetting = def.AUTOBRAKEMAX
-    for _, setting in ipairs(autobrakeSettings) do
-        if requiredDeceleration <= setting.maxDeceleration then
-            chosenSetting = setting.setting
-            break
-        end
-    end
-
-    if chosenSetting == def.AUTOBRAKEMAX and requiredDeceleration <= autobrakeSettings[#autobrakeSettings].maxDeceleration then
-        chosenSetting = def.AUTOBRAKEMAX
-    end
-
-    P.logInfoTS(string.format(
-        "calcautobrake: vref=%.0f kts, weight=%.0f kg, rwyLen=%.0f m, custom=%s, multiplier=%.2f, reqDecel=%.2f -> AutoBrake %s",
-        tonumber(landingSpeed) or 0,
-        totalweightkgs or 0,
-        runwayLengthMeters,
-        tostring(customAdjust),
-        appliedMultiplier,
-        requiredDeceleration,
-        (chosenSetting == def.AUTOBRAKEMAX) and "MAX" or tostring(chosenSetting - 1)
-    ))
-
-    return chosenSetting
-end
-
 
 --------------------------------------------------------------------------------------------------------------
 function P.getdistance(lat1, lon1, lat2, lon2)
@@ -4631,7 +4224,9 @@ local function parseApproachCode(code, expectedRunway)
             I = def.NAVTYPEILS,
             G = def.NAVTYPEGLS,
             L = def.NAVTYPELPV,
-            R = def.NAVTYPERNAV
+            R = def.NAVTYPERNAV,
+            Q = "NDB", N = "NDB", V = def.NAVTYPEVOR,
+            D = "VDM", S = "VDM"
         }
         navType = navTypeMap[typeChar]
         typeTag = navType and typeChar or nil
@@ -4653,7 +4248,8 @@ local function parseApproachCode(code, expectedRunway)
         if expectedRunway and string.upper(expectedRunway) ~= runwayPart then
             return nil
         end
-    elseif navType ~= def.NAVTYPELDA then
+    elseif navType ~= def.NAVTYPELDA and navType ~= "NDB"
+        and navType ~= def.NAVTYPEVOR and navType ~= "VDM" then
         return nil
     else
         suffix = rest
@@ -5008,6 +4604,42 @@ local function normalizeCIFPIcao(icao)
         return nil
     end
     return string.upper(icao)
+end
+
+function P.loadLegacyCIFPLines(icao)
+    icao = normalizeCIFPIcao(icao)
+    if not icao then
+        return nil
+    end
+
+    P.cifpLegacyLinesCache = P.cifpLegacyLinesCache or {}
+    P.cifpLegacySourcePathCache = P.cifpLegacySourcePathCache or {}
+    if P.cifpLegacyLinesCache[icao] ~= nil then
+        local cached = P.cifpLegacyLinesCache[icao]
+        return cached and cached.lines or nil, cached and cached.source_path or nil
+    end
+
+    local searchPaths = {
+        string.format("Custom Data/CIFP/%s.dat", icao),
+        string.format("Resources/default data/CIFP/%s.dat", icao)
+    }
+    for _, candidate in ipairs(searchPaths) do
+        local file = io.open(candidate, "r")
+        if file then
+            local lines = {}
+            for line in file:lines() do
+                lines[#lines + 1] = line
+            end
+            file:close()
+            P.cifpLegacyLinesCache[icao] = { lines = lines, source_path = candidate }
+            P.cifpLegacySourcePathCache[icao] = candidate
+            return lines, candidate
+        end
+    end
+
+    P.cifpLegacyLinesCache[icao] = false
+    P.cifpLegacySourcePathCache[icao] = false
+    return nil
 end
 
 function P.getLegacyCIFPSourcePath(icao)
@@ -5832,9 +5464,24 @@ local function collectLegNameSet(legs_string, lat_array, lon_array)
     return names
 end
 
+local function normalizeRawSelectedApproachId(selectedAppId)
+    if type(selectedAppId) ~= "string" then
+        return nil
+    end
+    local id = trimString(selectedAppId):upper():gsub("%s+", "")
+    if id == "" or id == "------" then
+        return nil
+    end
+    return id
+end
+
+P.normalizeRawSelectedApproachId = normalizeRawSelectedApproachId
+
 local function parseSelectedApproachId(selectedAppId, expectedRunway)
     local parsed = parseApproachCode(selectedAppId, expectedRunway)
-    if not parsed or not parsed.runway then
+    if not parsed then return nil end
+    if not parsed.runway and parsed.navType ~= "NDB"
+        and parsed.navType ~= def.NAVTYPEVOR and parsed.navType ~= "VDM" then
         return nil
     end
     return parsed
@@ -5938,6 +5585,30 @@ function P.getApproachPfdModeLabel(mode)
     return info and info.label or nil
 end
 
+function P.isScatMmrSelected(side, routed)
+    local yal = _G.yal
+    if not yal or not yal.approachRef or not yal.approachRef.scat_selected
+        or not yal.mmrinstalled or get(yal.mmrinstalled) ~= def.ON then
+        return false
+    end
+    local useFo = (side == def.MMRFO or side == "fo")
+    if routed and yal.vhfnavsource then
+        local source = get(yal.vhfnavsource)
+        if source == -1 then useFo = false elseif source == 1 then useFo = true end
+    end
+    local modeRef, valueRef
+    if useFo then
+        modeRef, valueRef = yal.mmrfoactmode, yal.mmrfoactvalue
+    else
+        modeRef, valueRef = yal.mmrcptactmode, yal.mmrcptactvalue
+    end
+    if not modeRef or not valueRef or get(modeRef) ~= def.MMRGLS then return false end
+    -- The optional SCAT extension reserves short, zero-prefixed channels.
+    -- Receiver identity is independent of the current FMC approach selection.
+    local channel = tonumber(get(valueRef))
+    return channel ~= nil and channel >= 1000 and channel <= 9999 and channel % 1 == 0
+end
+
 function P.getCurrentApproachModeLabel(side)
     local yal = _G.yal
     if not yal then
@@ -5945,11 +5616,12 @@ function P.getCurrentApproachModeLabel(side)
     end
 
     local useFo = (side == 2 or side == "fo")
+    local scat = P.isScatMmrSelected(side, true)
     local pfdModeRef = useFo and yal.autopilotpfdmodefo or yal.autopilotpfdmode
     if pfdModeRef then
         local label = P.getApproachPfdModeLabel(get(pfdModeRef))
         if label then
-            return label
+            return (label == "G L S" and scat) and "S C A T One" or label
         end
     end
 
@@ -5963,7 +5635,7 @@ function P.getCurrentApproachModeLabel(side)
     local gsRef = yal.apgscapturedstat
 
     if glsLocRef and glsGsRef and (get(glsLocRef) ~= 0 or get(glsGsRef) ~= 0) then
-        return "G L S"
+        return scat and "S C A T One" or "G L S"
     end
     if lpvLocRef and lpvGsRef and (get(lpvLocRef) ~= 0 or get(lpvGsRef) ~= 0) then
         return "L P V"
@@ -5986,6 +5658,7 @@ function P.resolveApproachGuidanceCapabilities(context)
 
     local yal = _G.yal
     local navdata = context.navdata
+    local scat = navdata and navdata.isScatI == true
     local detectedVariant = context.detectedVariant
     local selectedAppId = context.selectedAppId
     if selectedAppId == nil and yal and yal.fmsselectedapp then
@@ -6063,8 +5736,18 @@ function P.resolveApproachGuidanceCapabilities(context)
         guidanceFamily = "localizer"
     end
 
-    local channelCapable = mmrInstalled and lpvInstalled
+    local channelCapable = mmrInstalled and (scat or lpvInstalled)
+    local procedureClassValid = context.procedureClassValid == true
+    local rnpAr = procedureClassValid and context.rnpAr == true
+    local ianEligible = procedureClassValid and context.ianEligible == true
     local facPossible = (guidanceFamily == "rnav") and ((ianInfo ~= 0) or facCoursePlausible or facTrackPlausible)
+    if context.generatedIanCapable ~= nil then
+        -- Plan capability is independent of current display/capture offers.
+        facPossible = guidanceFamily == "rnav" and context.generatedIanCapable == true
+    end
+    if procedureClassValid and not ianEligible then
+        facPossible = false
+    end
     local gpPossible = facPossible and (not lateralOnly)
     local locGpPossible = (guidanceFamily == "localizer") and (ianInfo ~= 0) and (fmsIlsDisable ~= 0)
     local lpvPossible = (guidanceFamily == "lpv") and channelCapable
@@ -6093,7 +5776,7 @@ function P.resolveApproachGuidanceCapabilities(context)
         expectedVerticalMode = "GP"
         tuningKind = "mmr"
         captainTuneMode = def.MMRGLS
-        guidanceSummary = "Expected G L S guidance"
+        guidanceSummary = scat and "Expected S C A T One guidance" or "Expected G L S guidance"
     elseif guidanceFamily == "lpv" then
         expectedLateralMode = "LPV"
         expectedVerticalMode = lateralOnly and "NONE" or "GP"
@@ -6142,6 +5825,9 @@ function P.resolveApproachGuidanceCapabilities(context)
         lpvPossible = lpvPossible,
         glsPossible = glsPossible,
         ianInfo = ianInfo,
+        procedureClassValid = procedureClassValid,
+        rnpAr = rnpAr,
+        ianEligible = ianEligible,
         facCourse = facCourse,
         facCoursePlausible = facCoursePlausible,
         facTrack = facTrack,
@@ -7348,7 +7034,6 @@ function P.writetaxidatatable()
     for _, icao in ipairs(keys) do
         local entry = P.global_apt_index[icao]
         if entry then
-            entry.icao = icao
             write_line("")
             write_line("ICAO " .. tostring(icao))
             write_line(
@@ -8057,7 +7742,7 @@ local function global_apt_path()
         .. def.OSSEPARATOR .. "Earth nav data" .. def.OSSEPARATOR .. "apt.dat"
 end
 
-local GLOBAL_APT_INDEX_VERSION = 9
+local GLOBAL_APT_INDEX_VERSION = 10
 local GLOBAL_APT_INDEX_FILE = def.PLUGINOUTPUTPATH .. "apt_global.yalidx"
 local GLOBAL_APT_META_REFRESH_SEC = 30
 local GLOBAL_APT_INDEX_STEP_LINES = 10000
@@ -8212,7 +7897,7 @@ local function is_icao_token(token)
     return true
 end
 
-local function parse_airport_header_icao(line)
+local function parse_airport_header_id(line)
     local token, pos = next_token(line, 1)
     if token ~= "1" and token ~= "16" and token ~= "17" then
         return nil
@@ -8234,13 +7919,29 @@ local function parse_airport_header_icao(line)
     return t5
 end
 
+local function parse_airport_metadata_icao(line)
+    local token, pos = next_token(line, 1)
+    if token ~= "1302" then
+        return nil
+    end
+    local field
+    field, pos = next_token(line, pos)
+    if field ~= "icao_code" then
+        return nil
+    end
+    local icao = next_token(line, pos)
+    if is_icao_token(icao) then
+        return string.upper(icao)
+    end
+    return nil
+end
+
 local function scan_apt_for_icao(apt_path, target_icao)
     local file = io.open(apt_path, "rb")
     if not file then
         return nil, "open-failed"
     end
-    local found_offset = nil
-    local has_routes = false
+    local entry = nil
     local block_end = nil
     while true do
         local line_pos = file:seek()
@@ -8248,40 +7949,37 @@ local function scan_apt_for_icao(apt_path, target_icao)
         if not line then
             break
         end
-        local header_icao = parse_airport_header_icao(line)
-        if header_icao then
-            header_icao = string.upper(header_icao)
-            if found_offset then
+        local airport_id = parse_airport_header_id(line)
+        if airport_id then
+            airport_id = string.upper(airport_id)
+            if entry and (entry.airport_id == target_icao or entry.icao == target_icao) then
                 block_end = line_pos
                 break
             end
-            if header_icao == target_icao then
-                found_offset = line_pos
+            entry = {
+                airport_id = airport_id,
+                icao = airport_id,
+                path = apt_path,
+                offset = line_pos,
                 has_routes = false
-            end
-        elseif found_offset then
+            }
+        elseif entry then
             local code = next_token(line, 1)
             if code == "1201" or code == "1202" or code == "1206" then
-                has_routes = true
+                entry.has_routes = true
+            elseif code == "1302" then
+                entry.icao = parse_airport_metadata_icao(line) or entry.icao
             end
         end
     end
     local size = file:seek("end")
     file:close()
-    if not found_offset then
+    if not entry or (entry.airport_id ~= target_icao and entry.icao ~= target_icao) then
         return nil, "not-found"
     end
-    if not block_end then
-        block_end = size or found_offset
-    end
-    return {
-        icao = target_icao,
-        path = apt_path,
-        offset = found_offset,
-        length = block_end - found_offset,
-        size = size or 0,
-        has_routes = has_routes
-    }
+    entry.length = (block_end or size or entry.offset) - entry.offset
+    entry.size = size or 0
+    return entry
 end
 
 
@@ -8411,7 +8109,7 @@ local function parse_taxi_data(entry)
     local strict_limit = limit > entry.offset
     local allow_extend = entry.source == "global-index"
     local extended = false
-    local target_icao = entry.icao
+    local target_icao = entry.airport_id or entry.icao
     if allow_extend and entry.has_routes == false then
         strict_limit = false
         extended = true
@@ -8914,7 +8612,7 @@ local function parse_taxi_data(entry)
         if not line then
             break
         end
-        local header_icao = parse_airport_header_icao(line)
+        local header_icao = parse_airport_header_id(line)
         if header_icao then
             header_icao = string.upper(header_icao)
             if not target_icao then
@@ -9018,25 +8716,18 @@ local function parse_taxi_data(entry)
             if lat and lon then
                 local heading = tonumber(tokens[4]) or 0
                 local ramp_type = tokens[5] or ""
+                local ramp_aircraft_types = tokens[6] or ""
                 local ramp_operation = ""
-                local name_start = 6
-                local op_token = tokens[6]
-                if op_token then
-                    local op = string.lower(op_token)
-                    if op == "airline" or op == "cargo" or op == "general_aviation" or op == "military" or op == "none" then
-                        ramp_operation = op
-                        name_start = 7
-                    end
-                end
                 local name = ""
-                if #tokens >= name_start then
-                    name = table.concat(tokens, " ", name_start)
+                if #tokens >= 7 then
+                    name = table.concat(tokens, " ", 7)
                 end
                 local ramp = {
                     lat = lat,
                     lon = lon,
                     heading = heading,
                     ramp_type = ramp_type,
+                    ramp_aircraft_types = ramp_aircraft_types,
                     ramp_operation = ramp_operation,
                     name = name
                 }
@@ -10264,6 +9955,20 @@ local function meta_matches(idx_meta, cur_meta)
     return true
 end
 
+local function index_global_airport(entries, aliases, entry)
+    entries[entry.airport_id] = entry
+    local icao = entry.icao
+    if icao ~= entry.airport_id then
+        local previous = aliases[icao]
+        if previous == nil or (previous and previous.airport_id == entry.airport_id) then
+            aliases[icao] = entry
+        elseif previous and previous.airport_id ~= entry.airport_id then
+            -- Duplicate ICAO metadata must not select an arbitrary airport.
+            aliases[icao] = false
+        end
+    end
+end
+
 local function load_global_index(meta)
     local file = io.open(GLOBAL_APT_INDEX_FILE, "r")
     if not file then
@@ -10326,16 +10031,17 @@ local function load_global_index(meta)
         return nil
     end
 
-    local entries = {}
+    local entries, aliases = {}, {}
     while true do
         local line = file:read("*l")
         if not line then
             break
         end
-        local parts = split_tabs(line, 4)
-        local icao = parts[1]
-        if icao and icao ~= "" then
-            entries[icao] = {
+        local parts = split_tabs(line, 5)
+        local airport_id, icao = parts[1], parts[5]
+        if is_icao_token(airport_id) and is_icao_token(icao) then
+            index_global_airport(entries, aliases, {
+                airport_id = airport_id,
                 icao = icao,
                 path = meta.path,
                 offset = tonumber(parts[2]) or 0,
@@ -10343,11 +10049,14 @@ local function load_global_index(meta)
                 size = meta.size,
                 has_routes = tonumber(parts[4]) == 1,
                 source = "global-index"
-            }
+            })
+        else
+            file:close()
+            return nil
         end
     end
     file:close()
-    return entries
+    return entries, aliases
 end
 
 local function write_global_index(meta, entries)
@@ -10368,10 +10077,10 @@ local function write_global_index(meta, entries)
     file:write("FINGERPRINT\t", meta.fingerprint and tostring(meta.fingerprint) or "-", "\n")
     file:write("DATA\n")
 
-    for icao, entry in pairs(entries) do
-        if icao and entry and entry.offset then
+    for airport_id, entry in pairs(entries) do
+        if airport_id and entry and entry.offset then
             local has_routes = entry.has_routes and 1 or 0
-            file:write(tostring(icao), "\t", tostring(entry.offset or 0), "\t", tostring(entry.length or 0), "\t", tostring(has_routes), "\n")
+            file:write(tostring(airport_id), "\t", tostring(entry.offset or 0), "\t", tostring(entry.length or 0), "\t", tostring(has_routes), "\t", tostring(entry.icao or airport_id), "\n")
         end
     end
     file:close()
@@ -10387,21 +10096,23 @@ local function close_global_job(job)
 end
 
 local function finalize_job_airport(job, block_end)
-    if not job or not job.current_icao or not job.current_offset then
+    if not job or not job.current_airport_id or not job.current_offset then
         return
     end
     local length = (block_end or 0) - job.current_offset
     if length < 0 then
         length = 0
     end
-    job.entries[job.current_icao] = {
+    index_global_airport(job.entries, job.aliases, {
+        airport_id = job.current_airport_id,
+        icao = job.current_icao or job.current_airport_id,
         path = job.meta.path,
         offset = job.current_offset,
         length = length,
         size = job.meta.size,
         has_routes = job.current_has_routes,
         source = "global-index"
-    }
+    })
 end
 
 local function start_global_index_job(meta, reason)
@@ -10412,6 +10123,7 @@ local function start_global_index_job(meta, reason)
         return false
     end
     P.global_apt_index = {}
+    P.global_apt_aliases = {}
     P.global_apt_index_meta = meta
     P.global_apt_index_key = global_meta_key(meta)
     P.global_apt_index_ready = false
@@ -10419,6 +10131,8 @@ local function start_global_index_job(meta, reason)
         file = file,
         meta = meta,
         entries = P.global_apt_index,
+        aliases = P.global_apt_aliases,
+        current_airport_id = nil,
         current_icao = nil,
         current_offset = nil,
         current_has_routes = false,
@@ -10464,19 +10178,22 @@ local function step_global_index_job(job, max_lines, max_sec)
         lines = lines + 1
         job.lines = job.lines + 1
 
-        local header_icao = parse_airport_header_icao(line)
-        if header_icao then
-            header_icao = string.upper(header_icao)
-            if job.current_icao and job.current_offset then
+        local airport_id = parse_airport_header_id(line)
+        if airport_id then
+            airport_id = string.upper(airport_id)
+            if job.current_airport_id and job.current_offset then
                 finalize_job_airport(job, pos)
             end
-            job.current_icao = header_icao
+            job.current_airport_id = airport_id
+            job.current_icao = airport_id
             job.current_offset = pos
             job.current_has_routes = false
-        elseif job.current_icao then
+        elseif job.current_airport_id then
             local code = next_token(line, 1)
             if code == "1201" or code == "1202" or code == "1206" then
                 job.current_has_routes = true
+            elseif code == "1302" then
+                job.current_icao = parse_airport_metadata_icao(line) or job.current_icao
             else
                 -- Fallback: guard against odd whitespace or token parsing issues.
                 local i = 1
@@ -10567,6 +10284,7 @@ local function ensure_global_index(reason)
         close_global_job(P.global_apt_index_job)
         P.global_apt_index_job = nil
         P.global_apt_index = {}
+        P.global_apt_aliases = {}
         P.global_apt_index_ready = false
         P.global_apt_index_key = key
         P.global_apt_index_meta = meta
@@ -10575,9 +10293,10 @@ local function ensure_global_index(reason)
         return meta, nil
     end
     if (not P.global_apt_index_job) and (not P.global_apt_index_ready) then
-        local loaded = load_global_index(meta)
+        local loaded, aliases = load_global_index(meta)
         if loaded and next(loaded) ~= nil then
             P.global_apt_index = loaded
+            P.global_apt_aliases = aliases
             P.global_apt_index_meta = meta
             P.global_apt_index_ready = true
             helpers.logInfoTS(
@@ -10626,12 +10345,19 @@ function P.isGlobalAptIndexRunning()
     return P.global_apt_index_job ~= nil
 end
 
-local function get_global_index_entry(icao, reason)
+local function get_global_index_entry(icao, reason, airport_id)
     local meta, err = ensure_global_index(reason or "demand")
     if not meta then
         return nil, err
     end
     local entry = P.global_apt_index and P.global_apt_index[icao] or nil
+    if not entry and P.global_apt_index_ready and P.global_apt_aliases then
+        entry = P.global_apt_aliases[icao]
+    end
+    -- A renamed custom airport can still share its scenery ID with older globals.
+    if not entry and airport_id and P.global_apt_index then
+        entry = P.global_apt_index[airport_id]
+    end
     if entry then
         return entry
     end
@@ -10679,7 +10405,7 @@ function P.findAptDatForIcao(icao)
         return addon_entry
     end
 
-    local global_entry, gerr = get_global_index_entry(code, "find-icao")
+    local global_entry, gerr = get_global_index_entry(code, "find-icao", addon_entry and addon_entry.airport_id)
     if global_entry and global_entry.has_routes then
         return global_entry
     end
@@ -10708,7 +10434,7 @@ function P.findAptDatForIcaoWithPolicy(icao, policy)
 
     local pref = tostring(policy or "auto")
     local addon_entry = scan_addon_for_icao(code)
-    local global_entry, gerr = get_global_index_entry(code, "find-icao")
+    local global_entry, gerr = get_global_index_entry(code, "find-icao", addon_entry and addon_entry.airport_id)
 
     if pref == "addon" then
         if addon_entry then
@@ -10760,6 +10486,7 @@ function P.clearTaxiIndexCache()
     close_global_job(P.global_apt_index_job)
     P.global_apt_index_job = nil
     P.global_apt_index = {}
+    P.global_apt_aliases = {}
     P.global_apt_index_ready = false
     P.addon_apt_cache = {}
     if P.global_index_timer then
@@ -10767,50 +10494,6 @@ function P.clearTaxiIndexCache()
         P.global_index_timer = nil
     end
 end
-
---------------------------------------------------------------------------------------------------------------
-function P.writeZiboCalcTable(ziboTable)
-    if type(ziboTable) ~= "table" then
-        sasl.logDebug("writeZiboCalcTable: no table to write")
-        return false
-    end
-    local function tableNameList(tbl)
-        local list = {}
-        for k, _ in pairs(tbl or {}) do
-            table.insert(list, tostring(k))
-        end
-        table.sort(list)
-        return list
-    end
-    local basePath = def.PLUGINOUTPUTPATH
-    local file, err = io.open(basePath .. "yal_zibo_calc.txt", "w")
-    if not file then
-        sasl.logDebug("writeZiboCalcTable: open failed: " .. tostring(err))
-        return false
-    end
-    local function writeSection(title, tbl)
-        file:write("[" .. title .. "]\n")
-        if not tbl then
-            file:write("(nil)\n")
-            return
-        end
-        local keys = tableNameList(tbl)
-        for _, k in ipairs(keys) do
-            file:write(k .. "\n")
-        end
-    end
-    writeSection("flaps", ziboTable.flaps)
-    writeSection("vref", ziboTable.vref)
-    writeSection("vref_idx", ziboTable.vref and ziboTable.vref.idx)
-    writeSection("cg", ziboTable.cg)
-    writeSection("wet", ziboTable.wet)
-    writeSection("takeoff", ziboTable.takeoff)
-    file:close()
-    sasl.logDebug("Zibo calc table written to " .. basePath .. "yal_zibo_calc.txt")
-    return true
-end
-
---------------------------------------------------------------------------------------------------------------
 
 function P.getTableSize(tbl)
     local count = 0
@@ -10969,113 +10652,6 @@ function P.getrwyheadingfromnavdata(navdatatable, icao, rwy)
 
 end 
 
---------------------------------------------------------------------------------------------------------------
-function P.loadZiboReferenceTables()
-    local path = def.ZIBO_B738_CALC_PATH
-    local file, err = io.open(path, "r")
-    if not file then
-        sasl.logDebug("Zibo reference load failed (open): " .. tostring(err))
-        return nil
-    end
-    local content = file:read("*a")
-    file:close()
-    if not content or content == "" then
-        sasl.logDebug("Zibo reference load failed: empty file")
-        return nil
-    end
-
-    -- Generic table extractor
-    local function extractTableAt(pos)
-        if not pos then return nil end
-        local bracePos = content:find("{", pos)
-        if not bracePos then return nil end
-        local depth = 0
-        for i = bracePos, #content do
-            local ch = content:sub(i, i)
-            if ch == "{" then
-                depth = depth + 1
-            elseif ch == "}" then
-                depth = depth - 1
-                if depth == 0 then
-                    local literal = content:sub(bracePos, i)
-                    local chunk, loadErr = loadstring("return " .. literal)
-                    if not chunk then
-                        return nil
-                    end
-                    setfenv(chunk, {})
-                    local ok, res = pcall(chunk)
-                    if ok and type(res) == "table" then
-                        return res
-                    end
-                    return nil
-                end
-            end
-        end
-        return nil
-    end
-
-    local result = {
-        flaps = {},
-        cg = {},
-        vref = { idx = {} },
-        wet = {},
-        takeoff = {}
-    }
-
-    -- Collect all table names from assignments and raw_table('name')
-    local names = {}
-    for name in content:gmatch("([%w_]+)%s*=") do
-        names[name] = true
-    end
-    for name in content:gmatch("raw_table%('%s*([%w_]+)%s*'%)") do
-        names[name] = true
-    end
-
-    local function categorize(name, tbl)
-        if not tbl then return end
-        if name:match("^flaps_") then
-            result.flaps[name] = tbl
-        elseif name:match("^cg_") then
-            result.cg[name] = tbl
-        elseif name:match("^vref_calc_idx") then
-            result.vref.idx[name] = tbl
-        elseif name:match("^vref_calc") then
-            result.vref[name] = tbl
-        elseif name == "v1_wet" or name == "vr_wet" or name == "v2_wet" or name == "v1_adj_wet" then
-            result.wet[name] = tbl
-        elseif name == "takeoff_thrust" or name == "v1_adj_wet" then
-            result.takeoff[name] = tbl
-        end
-    end
-
-    for name in pairs(names) do
-        if name:match("^(flaps_.*)") or name:match("^cg_") or name:match("^vref_calc") or name:match("^v1_") or name:match("^v2_") or name:match("^vr_") or name:match("^takeoff_thrust") then
-            local startPos = select(1, content:find(name .. "%s*="))
-            if startPos then
-                local tbl = extractTableAt(startPos)
-                categorize(name, tbl)
-            end
-        end
-    end
-
-    local hasData = (next(result.flaps) ~= nil) or (next(result.vref) ~= nil) or (next(result.cg) ~= nil) or (next(result.wet) ~= nil) or (next(result.takeoff) ~= nil)
-    if not hasData then
-        sasl.logDebug("Zibo reference load: no tables parsed from " .. path)
-        return nil
-    end
-
-    local flapsCount, vrefCount, vrefIdxCount, cgCount, wetCount, takeoffCount = 0, 0, 0, 0, 0, 0
-    for _ in pairs(result.flaps) do flapsCount = flapsCount + 1 end
-    for _ in pairs(result.vref) do vrefCount = vrefCount + 1 end
-    for _ in pairs(result.vref.idx) do vrefIdxCount = vrefIdxCount + 1 end
-    for _ in pairs(result.cg) do cgCount = cgCount + 1 end
-    for _ in pairs(result.wet) do wetCount = wetCount + 1 end
-    for _ in pairs(result.takeoff) do takeoffCount = takeoffCount + 1 end
-    P.logInfoTS(string.format("Loaded Zibo reference tables from %s (flaps=%d, vref=%d idx=%d, cg=%d, wet=%d, takeoff=%d)", path, flapsCount, vrefCount, vrefIdxCount, cgCount, wetCount, takeoffCount))
-    return result
-end
-
---------------------------------------------------------------------------------------------------------------
 function P.getFuelCapacityFactor(fuelTemp)
     local temp = tonumber(fuelTemp) or 15
     local delta = temp - 15
@@ -11089,55 +10665,6 @@ function P.getFuelCapacityFactor(fuelTemp)
     return coef
 end
 
---------------------------------------------------------------------------------------------------------------
-function P.getZiboVref(ziboTable, variant, flaps, weightKgs)
-    if type(ziboTable) ~= "table" or type(ziboTable.vref) ~= "table" then return nil end
-    local function pickVrefTable()
-        if variant == def.B737VARIANT_600 then
-            return ziboTable.vref["vref_calc_600"]
-        elseif variant == def.B737VARIANT_700 or variant == def.B737VARIANT_MAX7 then
-            return ziboTable.vref["vref_calc_700"]
-        elseif variant == def.B737VARIANT_900 or variant == def.B737VARIANT_MAX8 or variant == def.B737VARIANT_MAX9 then
-            return ziboTable.vref["vref_calc_900"] or ziboTable.vref["vref_calc"]
-        else -- default/-1/800/8200 etc.
-            return ziboTable.vref["vref_calc"]
-        end
-    end
-
-    local vrefTbl = pickVrefTable()
-    if type(vrefTbl) ~= "table" then return nil end
-    local flapKey = tonumber(flaps)
-    if not flapKey then return nil end
-    local flapSub = vrefTbl[flapKey]
-    if type(flapSub) ~= "table" then return nil end
-
-    local weightTon = (tonumber(weightKgs) or 0) / 1000
-    if weightTon <= 0 then return nil end
-
-    -- find nearest lower/upper weights
-    local lowerW, upperW = nil, nil
-    for w, _ in pairs(flapSub) do
-        local wt = tonumber(w)
-        if wt then
-            if wt <= weightTon and (not lowerW or wt > lowerW) then lowerW = wt end
-            if wt >= weightTon and (not upperW or wt < upperW) then upperW = wt end
-        end
-    end
-    if not lowerW and not upperW then return nil end
-    if lowerW and not upperW then upperW = lowerW end
-    if upperW and not lowerW then lowerW = upperW end
-
-    local vLower = flapSub[lowerW]
-    local vUpper = flapSub[upperW]
-    if not vLower or not vUpper then return nil end
-    if upperW == lowerW then return tonumber(vLower) end
-
-    local ratio = (weightTon - lowerW) / (upperW - lowerW)
-    local vref = vLower + (vUpper - vLower) * ratio
-    return tonumber(vref)
-end
-
---------------------------------------------------------------------------------------------------------------
 -- Zibo thrust rating selection based on variant and N1 mode
 -- Returns a rating tag string matching table suffixes, e.g. "24k", "22k_700", "18k_600"
 function P.selectZiboThrustRating(variant, n1mode)

@@ -3,11 +3,15 @@ local settings = require("settings")
 require("helpers")
 require("yal")
 local autoUnicom = require("auto_unicom")
+local vnavDescentPackage = require("vnav_descent_package")
+local vnavDescentTransaction = require("vnav_descent_transaction")
 
 local debugOverlayWindow
 local debugOverlayInitialized = false
 local setupWindow
 local setupInitialized = false
+local supportWindow
+local supportInitialized = false
 local taxiWindow
 local taxiInitialized = false
 local taxiComponent
@@ -23,13 +27,25 @@ local updatePopupComponent
 local remember_ignored_updates
 local show_yal_update_confirm
 local run_yal_update_install
+local show_vnav_descent_status
+local show_vnav_descent_confirm
+local run_vnav_descent_action
+local show_update_maintenance
+local maybeRunStartupUpdateCheck
+local vnavUi = {}
 local startupUpdateCheckDone = false
 local startupUpdateCheckEarliest = 0
 local startupUpdateCheckPerformed = false
+local vnavTargetLogKey = nil
+local vnavPackageStatusLogKey = nil
+local vnavAircraftRelativePath = globalPropertys("sim/aircraft/view/acf_relative_path")
 local menu_taxi = nil
+local menu_updates = nil
+local menu_support = nil
 local taxiGateLastLogTime = 0
 local autoUnicomRuntime = {
     refs = nil,
+    provider = nil,
     nextBindAt = 0,
     unavailableLogged = false,
     modePrerequisiteLogged = false,
@@ -39,12 +55,83 @@ local autoUnicomRuntime = {
     }
 }
 
-local function auto_unicom_refs_valid(refs)
+local AUTO_UNICOM_BASE_REF_KEYS = {
+    "api_version", "ready", "mode", "transport_state", "request_text",
+    "request_seq", "result_seq", "result_code", "result_detail"
+}
+local AUTO_UNICOM_V2_REF_KEYS = {
+    "request_channels", "request_voice_text", "voice_state",
+    "voice_result_seq", "voice_result_code", "voice_result_detail"
+}
+local AUTO_UNICOM_V3_REF_KEYS = { "effective_callsign" }
+
+local function auto_unicom_ref_keys_valid(refs, keys)
     if type(refs) ~= "table" then return false end
-    for _, prop in pairs(refs) do
+    for _, key in ipairs(keys) do
+        local prop = refs[key]
         if not prop or not isProperty(prop) then return false end
     end
     return true
+end
+
+local function auto_unicom_api_version(refs)
+    if not auto_unicom_ref_keys_valid(refs, { "api_version" }) then return nil end
+    local ok, version = pcall(get, refs.api_version)
+    if not ok then return nil end
+    return tonumber(version)
+end
+
+local function auto_unicom_refs_valid(refs)
+    if not auto_unicom_ref_keys_valid(refs, AUTO_UNICOM_BASE_REF_KEYS) then return false end
+    local version = auto_unicom_api_version(refs)
+    return version == 3
+        and auto_unicom_ref_keys_valid(refs, AUTO_UNICOM_V2_REF_KEYS)
+        and auto_unicom_ref_keys_valid(refs, AUTO_UNICOM_V3_REF_KEYS)
+end
+
+local function bind_auto_unicom_candidate(provider)
+    local pluginId = sasl.findPluginBySignature(provider.signature)
+    if pluginId == NO_PLUGIN_ID then return nil, "plugin_not_found" end
+
+    local base = provider.namespace
+    local bound = {
+        api_version = globalProperty(base .. "api_version"),
+        ready = globalProperty(base .. "ready"),
+        mode = globalProperty(base .. "mode"),
+        transport_state = globalProperty(base .. "transport_state"),
+        request_text = globalPropertys(base .. "request_text"),
+        request_seq = globalProperty(base .. "request_seq"),
+        result_seq = globalProperty(base .. "result_seq"),
+        result_code = globalProperty(base .. "result_code"),
+        result_detail = globalPropertys(base .. "result_detail"),
+        request_channels = globalProperty(base .. "request_channels"),
+        request_voice_text = globalPropertys(base .. "request_voice_text"),
+        voice_state = globalProperty(base .. "voice_state"),
+        voice_result_seq = globalProperty(base .. "voice_result_seq"),
+        voice_result_code = globalProperty(base .. "voice_result_code"),
+        voice_result_detail = globalPropertys(base .. "voice_result_detail"),
+        effective_callsign = globalPropertys(base .. "effective_callsign")
+    }
+    if not auto_unicom_ref_keys_valid(bound, AUTO_UNICOM_BASE_REF_KEYS)
+        or not auto_unicom_ref_keys_valid(bound, AUTO_UNICOM_V2_REF_KEYS)
+        or not auto_unicom_ref_keys_valid(bound, AUTO_UNICOM_V3_REF_KEYS) then
+        return nil, "datarefs_incomplete"
+    end
+
+    local apiVersion = auto_unicom_api_version(bound)
+    if apiVersion ~= 3 then
+        return nil, "unsupported_api_version_" .. tostring(apiVersion or "unavailable")
+    end
+    return bound, nil
+end
+
+local function format_auto_unicom_provider_attempts(attempts)
+    local parts = {}
+    for _, attempt in ipairs(attempts or {}) do
+        parts[#parts + 1] = tostring(attempt.provider and attempt.provider.signature or "unknown")
+            .. "=" .. tostring(attempt.reason or "unavailable")
+    end
+    return table.concat(parts, ", ")
 end
 
 local function bind_auto_unicom_datarefs()
@@ -55,38 +142,26 @@ local function bind_auto_unicom_datarefs()
     if now < autoUnicomRuntime.nextBindAt then return false end
     autoUnicomRuntime.nextBindAt = now + 5
 
-    local pluginId = sasl.findPluginBySignature("wahltho.ivao.monitor")
-    if pluginId == NO_PLUGIN_ID then
+    local lockedProviderId = autoUnicomRuntime.provider and autoUnicomRuntime.provider.id or nil
+    local selection, attempts = autoUnicom.selectProvider(bind_auto_unicom_candidate, lockedProviderId)
+    if not selection then
         if not autoUnicomRuntime.unavailableLogged then
             autoUnicomRuntime.unavailableLogged = true
-            helpers.logInfoTS("IVAO Auto-Unicom enabled but IVAO Monitor is not available")
+            local prefix = lockedProviderId and "selected provider unavailable" or "no compatible provider"
+            helpers.logInfoTS("YAL Auto-Unicom " .. prefix .. ": "
+                .. format_auto_unicom_provider_attempts(attempts))
         end
         return false
     end
 
-    local base = "ivao_monitor/autounicom/"
-    local bound = {
-        api_version = globalProperty(base .. "api_version"),
-        ready = globalProperty(base .. "ready"),
-        mode = globalProperty(base .. "mode"),
-        transport_state = globalProperty(base .. "transport_state"),
-        request_text = globalPropertys(base .. "request_text"),
-        request_seq = globalProperty(base .. "request_seq"),
-        result_seq = globalProperty(base .. "result_seq"),
-        result_code = globalProperty(base .. "result_code"),
-        result_detail = globalPropertys(base .. "result_detail")
-    }
-    if not auto_unicom_refs_valid(bound) then
-        if not autoUnicomRuntime.unavailableLogged then
-            autoUnicomRuntime.unavailableLogged = true
-            helpers.logInfoTS("IVAO Auto-Unicom enabled but API DataRefs are not ready")
-        end
-        return false
-    end
-
-    autoUnicomRuntime.refs = bound
+    autoUnicomRuntime.refs = selection.refs
+    autoUnicomRuntime.provider = selection.provider
     autoUnicomRuntime.unavailableLogged = false
-    helpers.logInfoTS("IVAO Auto-Unicom DataRefs bound")
+    helpers.logInfoTS(string.format(
+        "YAL Auto-Unicom provider selected name=%s signature=%s namespace=%s api_version=%s",
+        tostring(selection.provider.name), tostring(selection.provider.signature),
+        tostring(selection.provider.namespace), tostring(auto_unicom_api_version(selection.refs))
+    ))
     return true
 end
 
@@ -94,6 +169,7 @@ autoUnicom.configure({
     yal = yal,
     def = def,
     helpers = helpers,
+    refdata = refdata,
     sources = autoUnicomRuntime.sources,
     getRefs = function() return autoUnicomRuntime.refs end
 })
@@ -326,6 +402,74 @@ local function maybeInitSetupWindow()
     helpers.logInfoTS("Settings window initialized")
 end
 
+local function maybeInitSupportWindow()
+    local function toggleSupport()
+        if supportWindow then
+            supportWindow:setIsVisible(not supportWindow:isVisible())
+        end
+    end
+
+    if supportInitialized then
+        if not menu_support and yal.menu_main then
+            menu_support = sasl.appendMenuItem(yal.menu_main, "Support", toggleSupport)
+        end
+        return
+    end
+
+    local ok, modOrErr = pcall(require, "windows.support")
+    if not ok then
+        sasl.logWarning("Support window failed to load: " .. tostring(modOrErr))
+        supportInitialized = true
+        return
+    end
+
+    local mod = modOrErr
+    if not mod or not mod.newComponent then
+        supportInitialized = true
+        sasl.logWarning("Support window module missing newComponent.")
+        return
+    end
+
+    local comp = mod.newComponent()
+    local w, h = mod.windowSize()
+    local xRoot, yRoot, wRoot, hRoot = sasl.windows.getMonitorBoundsOS(0)
+    local posX = xRoot + math.max(0, (wRoot - w) / 2)
+    local posY = yRoot + math.max(0, (hRoot - h) / 2)
+
+    supportWindow = contextWindow {
+        name = "YAL Support",
+        position = {posX, posY, w, h},
+        saveState = true,
+        visible = false,
+        noResize = true,
+        vrAuto = true,
+        noBackground = true,
+        noDecore = true,
+        proportional = false,
+        components = {comp}
+    }
+
+    if comp.setWindow then
+        comp:setWindow(supportWindow)
+    end
+
+    local cmdPath = def.APPNAMEPREFIX .. "/toggle_support_window"
+    local cmd = sasl.createCommand(cmdPath, "Toggle YAL Support Window")
+    sasl.registerCommandHandler(cmd, 0, function(phase)
+        if phase == SASL_COMMAND_BEGIN then
+            toggleSupport()
+        end
+        return 0
+    end)
+
+    if yal.menu_main and not menu_support then
+        menu_support = sasl.appendMenuItem(yal.menu_main, "Support", toggleSupport)
+    end
+
+    supportInitialized = true
+    helpers.logInfoTS("Support window initialized")
+end
+
 local function maybeInitTaxiWindow()
     if taxiInitialized then
         if not menu_taxi and yal.menu_main then
@@ -459,8 +603,47 @@ local function maybeInitTaxiPopupWindow()
     helpers.logInfoTS("Taxi guidance popup initialized")
 end
 
+local function normalize_status_lines(value)
+    local lines = {}
+    local function append_value(raw)
+        local text = tostring(raw or "")
+        local startPos = 1
+        while true do
+            local breakPos = string.find(text, "\n", startPos, true)
+            if not breakPos then
+                lines[#lines + 1] = string.sub(text, startPos)
+                break
+            end
+            lines[#lines + 1] = string.sub(text, startPos, breakPos - 1)
+            startPos = breakPos + 1
+        end
+    end
+    if type(value) == "table" then
+        for _, entry in ipairs(value) do append_value(entry) end
+    elseif value ~= nil then
+        append_value(value)
+    end
+    if #lines == 0 then lines[1] = "No status message returned." end
+    return lines
+end
+
+local function toggle_update_maintenance()
+    if updatePopupWindow and updatePopupWindow:isVisible() then
+        if updatePopupComponent and updatePopupComponent.clearPayload then
+            updatePopupComponent:clearPayload()
+        else
+            updatePopupWindow:setIsVisible(false)
+        end
+        return
+    end
+    if show_update_maintenance then show_update_maintenance(true) end
+end
+
 local function maybeInitUpdatePopupWindow()
     if updatePopupInitialized then
+        if not menu_updates and yal.menu_main then
+            menu_updates = sasl.appendMenuItem(yal.menu_main, "Updates & Maintenance", toggle_update_maintenance)
+        end
         return
     end
 
@@ -482,20 +665,71 @@ local function maybeInitUpdatePopupWindow()
         yal = yal,
         def = def,
         helpers = helpers,
-        onAcknowledge = function()
-            helpers.logInfoTS("Startup update popup snoozed")
+        onAcknowledge = function(payload)
+            if payload and payload.returnToMaintenance and show_update_maintenance then
+                show_update_maintenance(false)
+                return false
+            end
+            if payload and payload.kind == "vnav" then
+                helpers.logInfoTS("VNAV Descent Tables status popup closed")
+            else
+                helpers.logInfoTS("Startup update popup snoozed")
+            end
         end,
         onIgnore = function(payload)
             remember_ignored_updates(payload)
+            if payload and payload.mode == "maintenance" and show_update_maintenance then
+                show_update_maintenance(true)
+                return false
+            end
         end,
         onInstall = function(payload)
             return show_yal_update_confirm(payload)
         end,
         onConfirm = function(payload)
+            if payload and payload.kind == "vnav" then
+                return run_vnav_descent_action(payload)
+            end
             return run_yal_update_install(payload)
         end,
-        onCancel = function()
-            helpers.logInfoTS("YAL update confirmation cancelled")
+        onCancel = function(payload)
+            if payload and payload.returnToMaintenance and show_update_maintenance then
+                show_update_maintenance(false)
+                return false
+            end
+            if payload and payload.kind == "vnav" then
+                helpers.logInfoTS("VNAV Descent Tables action cancelled")
+            else
+                helpers.logInfoTS("YAL update confirmation cancelled")
+            end
+        end,
+        onAction = function(payload, action)
+            return show_vnav_descent_confirm(payload, action)
+        end,
+        onMaintenanceAction = function(_, action)
+            if action == "vnav" then
+                show_vnav_descent_status(true, nil, true)
+                return
+            end
+            local title
+            local result
+            if action == "adjust_qv" then
+                title = "Adjust QVs + X-Camera after CG shift"
+                result = helpers.adjustQuickViewsAndXCameraForCgChange()
+            elseif action == "apply_qv0" then
+                title = "Apply QV0 to Default View"
+                result = helpers.applyDefaultViewFromQV0()
+            else
+                return
+            end
+            updatePopupComponent:setPayload({
+                kind = "maintenance",
+                mode = "status",
+                title = title,
+                lines = normalize_status_lines(result),
+                okLabel = "OK",
+                returnToMaintenance = true,
+            })
         end
     })
     updatePopupComponent = comp
@@ -519,6 +753,9 @@ local function maybeInitUpdatePopupWindow()
 
     if comp.setWindow then
         comp:setWindow(updatePopupWindow)
+    end
+    if yal.menu_main and not menu_updates then
+        menu_updates = sasl.appendMenuItem(yal.menu_main, "Updates & Maintenance", toggle_update_maintenance)
     end
 
     updatePopupInitialized = true
@@ -659,8 +896,386 @@ local function choose_yal_ignore_version(yalInfo)
     return candidate
 end
 
-local function is_ignored_update(version, ignoredVersion)
-    return version and version ~= "" and ignoredVersion and ignoredVersion ~= "" and tostring(version) == tostring(ignoredVersion)
+local function update_ignore_token(kind, version)
+    if not version or version == "" then return "" end
+    return tostring(kind) .. "@" .. tostring(version)
+end
+
+local function is_ignored_update(version, ignoredVersion, kind)
+    if not version or version == "" or not ignoredVersion or ignoredVersion == "" then return false end
+    local stored = tostring(ignoredVersion)
+    return stored == tostring(version) or stored == update_ignore_token(kind, version)
+end
+
+local function read_string_property(prop)
+    if not prop or not isProperty(prop) then return "" end
+    local ok, value = pcall(get, prop)
+    if not ok then return "" end
+    return helpers.forceCleanString(tostring(value or ""))
+end
+
+local function detect_vnav_descent_package_target()
+    local result = vnavDescentPackage.detectLoadedAircraft({
+        xplane_path = sasl.getXPlanePath(),
+        acf_relative_path = read_string_property(vnavAircraftRelativePath),
+        separator = def.OSSEPARATOR,
+        levelup_release = helpers.getLatchedLevelUpRelease(),
+        levelup_flight_model = helpers.getLatchedLevelUpFm(),
+        zibo_runtime = helpers.isZibo(),
+    })
+    helpers.vnavDescentPackageTarget = result
+
+    local logKey = table.concat({
+        tostring(result.status or ""),
+        tostring(result.family or ""),
+        tostring(result.aircraft_relative_path or ""),
+        tostring(result.target_exists == true),
+        tostring(result.reason or ""),
+    }, "|")
+    if logKey ~= vnavTargetLogKey then
+        vnavTargetLogKey = logKey
+        helpers.logInfoTS(string.format(
+            "VNAV Descent Tables target: status=%s family=%s aircraft=%s target=%s reason=%s",
+            tostring(result.status or "unknown"),
+            tostring(result.family or "none"),
+            tostring(result.aircraft_relative_path or "unknown"),
+            tostring(result.target_path or "none"),
+            tostring(result.reason or "")
+        ))
+    end
+    return result
+end
+
+local function vnav_manifest_source(family)
+    if family == "zibo_upstream" then
+        return {
+            package_id = def.ZIBOVNAVTABLEPACKAGEID,
+            aircraft_family = family,
+            repository_url = def.ZIBOVNAVTABLEREPOSITORYURL,
+            manifest_url = def.ZIBOVNAVTABLEMANIFESTURL,
+        }
+    end
+    if family == "levelup_737ng" then
+        return {
+            package_id = def.LEVELUPVNAVTABLEPACKAGEID,
+            aircraft_family = family,
+            repository_url = def.LEVELUPVNAVTABLEREPOSITORYURL,
+            manifest_url = def.LEVELUPVNAVTABLEMANIFESTURL,
+        }
+    end
+    return nil
+end
+
+local function download_vnav_http_200(url)
+    local callOk, downloadOk, contents, responseCode = pcall(sasl.net.downloadFileContentsSync, url)
+    if not callOk then return nil, tostring(downloadOk or "download call failed") end
+    if not downloadOk then return nil, tostring(contents or "download failed") end
+    if tonumber(responseCode) ~= 200 then
+        return nil, "HTTP " .. tostring(responseCode or "unknown")
+    end
+    local normalized = vnavDescentPackage.normalizeDownloadedText(contents)
+    return normalized
+end
+
+local function log_vnav_package_status(result)
+    local components = result and result.components or {}
+    local logKey = table.concat({
+        tostring(result and result.status or ""),
+        tostring(result and result.local_version or ""),
+        tostring(result and result.available_version or ""),
+        tostring(components.table and components.table.state or ""),
+        tostring(components.dofile and components.dofile.state or ""),
+        tostring(components.kias and components.kias.state or ""),
+        tostring(components.mach and components.mach.state or ""),
+        tostring(result and result.reason or ""),
+        tostring(result and result.manifest_error or ""),
+    }, "|")
+    if logKey == vnavPackageStatusLogKey then return end
+    vnavPackageStatusLogKey = logKey
+    helpers.logInfoTS(string.format(
+        "VNAV Descent Tables package: status=%s local=%s available=%s components=table:%s,dofile:%s,kias:%s,mach:%s reason=%s manifest_error=%s",
+        tostring(result and result.status or "unknown"),
+        tostring(result and result.local_version or "none"),
+        tostring(result and result.available_version or "unknown"),
+        tostring(components.table and components.table.state or "n/a"),
+        tostring(components.dofile and components.dofile.state or "n/a"),
+        tostring(components.kias and components.kias.state or "n/a"),
+        tostring(components.mach and components.mach.state or "n/a"),
+        tostring(result and result.reason or ""),
+        tostring(result and result.manifest_error or "none")
+    ))
+end
+
+local function inspect_vnav_descent_package(target)
+    target = target or helpers.vnavDescentPackageTarget or detect_vnav_descent_package_target()
+    if not target or not target.family then
+        local result = {
+            status = "target_not_supported",
+            reason = target and target.reason or "loaded aircraft target is unavailable",
+            target = target,
+            safe_for_future_action = false,
+        }
+        helpers.vnavDescentPackageStatus = result
+        log_vnav_package_status(result)
+        return result
+    end
+
+    local source = vnav_manifest_source(target.family)
+    if not source or not source.manifest_url or source.manifest_url == "" then
+        local result = {
+            status = "manifest_unavailable",
+            reason = "no authorized manifest source for the detected aircraft family",
+            target = target,
+            safe_for_future_action = false,
+        }
+        helpers.vnavDescentPackageStatus = result
+        log_vnav_package_status(result)
+        return result
+    end
+
+    local manifestText, manifestDownloadError = download_vnav_http_200(source.manifest_url)
+    if not manifestText then
+        local result = {
+            status = target.status == "not_applicable_no_lua" and "not_applicable_no_lua" or "manifest_unavailable",
+            reason = target.status == "not_applicable_no_lua"
+                and target.reason
+                or "could not download the authorized release manifest",
+            target = target,
+            manifest_url = source.manifest_url,
+            manifest_error = manifestDownloadError or "could not download the authorized release manifest",
+            safe_for_future_action = false,
+        }
+        helpers.vnavDescentPackageStatus = result
+        log_vnav_package_status(result)
+        return result
+    end
+
+    if target.status ~= "supported" then
+        local manifest, manifestError = vnavDescentPackage.parseManifest(manifestText, source)
+        local result = {
+            status = target.status == "not_applicable_no_lua" and "not_applicable_no_lua" or "target_not_supported",
+            reason = target.reason,
+            target = target,
+            manifest = manifest,
+            available_version = manifest and manifest.package_version or nil,
+            manifest_url = source.manifest_url,
+            manifest_text = manifestText,
+            manifest_error = manifestError,
+            source = source,
+            safe_for_future_action = false,
+        }
+        helpers.vnavDescentPackageStatus = result
+        log_vnav_package_status(result)
+        return result
+    end
+
+    local result = vnavDescentPackage.inspectInstallation({
+        target = target,
+        manifest_text = manifestText,
+        expected = source,
+    })
+    result.manifest_url = source.manifest_url
+    result.manifest_text = manifestText
+    result.source = source
+    helpers.vnavDescentPackageStatus = result
+    log_vnav_package_status(result)
+    return result
+end
+
+vnavUi.statusLabels = {
+    installed_current = "Installed and current",
+    not_installed = "Not installed",
+    installed_outdated = "Installed package is outdated",
+    installed_newer = "Installed package is newer than this release",
+    repair_required = "Repair required",
+    aircraft_update_removed = "Aircraft update removed the hooks",
+    installed_legacy = "Legacy package detected",
+    partial_damaged = "Partial or damaged installation",
+    target_changed = "Aircraft patch anchors changed",
+    unsafe_foreign = "Foreign package markers detected",
+    manifest_unavailable = "Release manifest unavailable",
+    manifest_invalid = "Release manifest invalid",
+    not_applicable_no_lua = "Loaded aircraft has no XLua VNAV target",
+    target_not_supported = "Loaded aircraft is not supported",
+    target_read_failed = "Aircraft target could not be read",
+}
+
+function vnavUi.familyLabel(family)
+    if family == "zibo_upstream" then return "Upstream Zibo 737-800X" end
+    if family == "levelup_737ng" then return "LevelUp 737NG" end
+    return "Unsupported aircraft"
+end
+
+function vnavUi.needsAttention(status)
+    return status == "not_installed"
+        or status == "installed_outdated"
+        or status == "repair_required"
+        or status == "aircraft_update_removed"
+        or status == "installed_legacy"
+        or status == "partial_damaged"
+        or status == "target_changed"
+        or status == "unsafe_foreign"
+end
+
+function vnavUi.ignoreToken(result)
+    local manifest = result and result.manifest or nil
+    if not manifest or not manifest.package_id or not manifest.package_version then return "" end
+    return tostring(manifest.package_id) .. "@" .. tostring(manifest.package_version)
+end
+
+function vnavUi.download(url)
+    return download_vnav_http_200(url)
+end
+
+function vnavUi.payload(result, restore, manual)
+    local target = result and result.target or nil
+    local manifest = result and result.manifest or nil
+    local localVersion = result and result.local_version or nil
+    local installedText = localVersion and tostring(localVersion) or "Not installed"
+    if result and result.status == "installed_current" and not localVersion then installedText = tostring(result.available_version or "Installed") end
+    local backupText = restore and restore.available and "Available and verified" or tostring(restore and restore.reason or "No verified backup")
+    if result and result.status == "not_applicable_no_lua" then
+        installedText = "Not applicable"
+        backupText = "Not applicable"
+    end
+    local statusText = vnavUi.statusLabels[result and result.status or ""] or tostring(result and result.reason or "Unknown")
+    local actions = vnavDescentTransaction.availableActions(result, restore)
+    local token = vnavUi.ignoreToken(result)
+    return {
+        kind = "vnav",
+        mode = "vnav",
+        title = "VNAV Descent Tables",
+        lines = {
+            "Aircraft: " .. vnavUi.familyLabel(target and target.family),
+            "Loaded installation: " .. tostring(target and target.aircraft_relative_path or "Unknown"),
+            "Installed package: " .. installedText,
+            "Available package: " .. tostring(result and result.available_version or "Unknown"),
+            "Status: " .. statusText,
+            "Backup: " .. backupText,
+            "This aircraft modification is optional. YAL never installs or repairs it without confirmation.",
+        },
+        actions = actions,
+        manual = manual == true,
+        showIgnore = manual ~= true and vnavUi.needsAttention(result and result.status) and token ~= "",
+        ignoreLabel = "Ignore this version",
+        ignoreToken = token,
+        vnavStatus = result and result.status,
+        confirmedAircraftPath = target and target.aircraft_relative_path,
+    }
+end
+
+show_vnav_descent_status = function(manual, existingResult, returnToMaintenance)
+    local result = existingResult
+    if not result then
+        local target = detect_vnav_descent_package_target()
+        result = inspect_vnav_descent_package(target)
+    end
+    local restore = vnavDescentTransaction.inspectRestore({
+        target = result and result.target,
+        cache_root = def.YALCACHEPATH,
+    })
+    local payload = vnavUi.payload(result, restore, manual)
+    payload.returnToMaintenance = returnToMaintenance == true
+    if manual ~= true then
+        if not vnavUi.needsAttention(result and result.status) then return false end
+        local ignored = tostring(settings.appSettings[def.CONFIGIGNOREDVNAVTABLEPACKAGE] or "")
+        if payload.ignoreToken ~= "" and payload.ignoreToken == ignored then
+            helpers.logInfoTS("VNAV Descent Tables offer ignored for " .. payload.ignoreToken)
+            return false
+        end
+    end
+    maybeInitUpdatePopupWindow()
+    if updatePopupComponent and updatePopupComponent.setPayload then
+        updatePopupComponent:setPayload(payload)
+        return true
+    end
+    return false
+end
+
+show_vnav_descent_confirm = function(payload, action)
+    local labels = { install = "Install", update = "Update", repair = "Repair", uninstall = "Uninstall", restore = "Restore Backup" }
+    local allowed = false
+    for _, candidate in ipairs((payload and payload.actions) or {}) do
+        if candidate.id == action then allowed = true break end
+    end
+    if not allowed or not labels[action] or not updatePopupComponent or not updatePopupComponent.setPayload then return true end
+    local actionText = labels[action]
+    local detail = "YAL will create a generation backup before changing the loaded aircraft installation."
+    if action == "restore" then detail = "YAL will restore the verified previous generation and back up the state it replaces." end
+    updatePopupComponent:setPayload({
+        kind = "vnav",
+        mode = "confirm",
+        title = "Confirm VNAV Descent Tables",
+        lines = {
+            "Do you really want to " .. string.lower(actionText) .. " VNAV Descent Tables?",
+            "Aircraft: " .. tostring(payload.confirmedAircraftPath or "Unknown"),
+            detail,
+            "A full X-Plane restart is required after this operation.",
+        },
+        okLabel = actionText,
+        cancelLabel = "Cancel",
+        vnavAction = action,
+        confirmedAircraftPath = payload.confirmedAircraftPath,
+        returnToMaintenance = payload.returnToMaintenance == true,
+    })
+    return false
+end
+
+run_vnav_descent_action = function(payload)
+    local action = payload and payload.vnavAction or ""
+    local target = detect_vnav_descent_package_target()
+    local result
+    if not target or target.status ~= "supported" or target.aircraft_relative_path ~= payload.confirmedAircraftPath then
+        result = {
+            ok = false,
+            title = "VNAV Descent Tables",
+            lines = {
+                "The loaded aircraft changed after confirmation.",
+                "No aircraft file was changed.",
+            },
+        }
+    elseif action == "restore" then
+        result = vnavDescentTransaction.execute({
+            action = action,
+            target = target,
+            cache_root = def.YALCACHEPATH,
+            ensure_directory = helpers.check_create_path,
+            yal_version = def.VERSION,
+        })
+    else
+        local inspection = inspect_vnav_descent_package(target)
+        result = vnavDescentTransaction.execute({
+            action = action,
+            target = target,
+            manifest_text = inspection and inspection.manifest_text,
+            expected = inspection and inspection.source,
+            cache_root = def.YALCACHEPATH,
+            download = vnavUi.download,
+            ensure_directory = helpers.check_create_path,
+            remove_directory = helpers.remove_directory,
+            yal_version = def.VERSION,
+        })
+    end
+    helpers.logInfoTS(string.format(
+        "VNAV Descent Tables action: action=%s result=%s code=%s",
+        tostring(action),
+        tostring(result and result.ok == true),
+        tostring(result and result.code or "unknown")
+    ))
+    if result and result.ok then
+        inspect_vnav_descent_package(target)
+    end
+    if updatePopupComponent and updatePopupComponent.setPayload then
+        updatePopupComponent:setPayload({
+            kind = "vnav",
+            mode = "status",
+            title = result and result.title or "VNAV Descent Tables",
+            lines = result and result.lines or { "The operation did not return a status." },
+            okLabel = "OK",
+            returnToMaintenance = payload and payload.returnToMaintenance == true,
+        })
+    end
+    return false
 end
 
 remember_ignored_updates = function(payload)
@@ -670,18 +1285,23 @@ remember_ignored_updates = function(payload)
     local changed = false
     local yalInfo = payload.yal
     if yalInfo and yalInfo.available and yalInfo.ignoreVersion and yalInfo.ignoreVersion ~= "" then
-        settings.appSettings[def.CONFIGIGNOREDYALUPDATEVERSION] = tostring(yalInfo.ignoreVersion)
+        settings.appSettings[def.CONFIGIGNOREDYALUPDATEVERSION] = update_ignore_token("yal", yalInfo.ignoreVersion)
         changed = true
         helpers.logInfoTS("Ignored YAL update version v" .. tostring(yalInfo.ignoreVersion))
     end
     local ziboInfo = payload.zibo
     if ziboInfo and ziboInfo.available and ziboInfo.ignoreVersion and ziboInfo.ignoreVersion ~= "" then
-        settings.appSettings[def.CONFIGIGNOREDZIBOUPDATEVERSION] = tostring(ziboInfo.ignoreVersion)
+        settings.appSettings[def.CONFIGIGNOREDZIBOUPDATEVERSION] = update_ignore_token("zibo", ziboInfo.ignoreVersion)
         changed = true
         helpers.logInfoTS("Ignored Zibo update version v" .. tostring(ziboInfo.ignoreVersion))
     end
+    if payload.kind == "vnav" and payload.ignoreToken and payload.ignoreToken ~= "" then
+        settings.appSettings[def.CONFIGIGNOREDVNAVTABLEPACKAGE] = tostring(payload.ignoreToken)
+        changed = true
+        helpers.logInfoTS("Ignored VNAV Descent Tables package " .. tostring(payload.ignoreToken))
+    end
     if changed and settings.writeSettings then
-        settings.writeSettings(settings.appSettings)
+        settings.writeSettings(settings.appSettings, true)
     end
 end
 
@@ -706,6 +1326,7 @@ show_yal_update_confirm = function(payload)
         okLabel = "OK",
         cancelLabel = "Cancel",
         yal = yalInfo,
+        returnToMaintenance = payload and (payload.returnToMaintenance == true or payload.mode == "maintenance"),
     })
     return false
 end
@@ -722,29 +1343,86 @@ run_yal_update_install = function(payload)
             title = result and result.title or "YAL Update",
             lines = (result and result.lines) or { "YAL update finished." },
             okLabel = "OK",
+            returnToMaintenance = payload and payload.returnToMaintenance == true,
         })
     end
     return false
 end
 
-local function maybeRunStartupUpdateCheck()
-    if startupUpdateCheckDone then
+local function vnav_maintenance_summary(result)
+    local status = vnavUi.statusLabels[result and result.status or ""]
+        or tostring(result and result.reason or "Status unavailable")
+    local installed = result and result.local_version or nil
+    if result and result.status == "not_applicable_no_lua" then
+        installed = "not applicable"
+    elseif not installed or installed == "" then
+        installed = "not installed"
+    end
+    local available = result and result.available_version or nil
+    if not available or available == "" then available = "unknown" end
+    return string.format("VNAV: %s | installed %s | available %s", status, tostring(installed), tostring(available))
+end
+
+local function set_update_maintenance_payload(vnavInspection)
+    maybeInitUpdatePopupWindow()
+    local info = helpers.startupUpdateInfo or {}
+    local yalInfo = info.yal or {}
+    if updatePopupComponent and updatePopupComponent.setPayload then
+        updatePopupComponent:setPayload({
+            kind = "maintenance",
+            mode = "maintenance",
+            title = "Updates & Maintenance",
+            checkedAt = info.ts or (os.time() or 0),
+            channel = info.channel,
+            yal = yalInfo,
+            zibo = info.zibo,
+            vnavSummary = vnav_maintenance_summary(vnavInspection or helpers.vnavDescentPackageStatus),
+            laterLabel = "Close",
+            installLabel = yalInfo.installLabel or "Install YAL Update",
+        })
+    end
+end
+
+show_update_maintenance = function(refresh)
+    if refresh == false and helpers.startupUpdateInfo then
+        set_update_maintenance_payload(helpers.vnavDescentPackageStatus)
+        return
+    end
+    if maybeRunStartupUpdateCheck then maybeRunStartupUpdateCheck(true) end
+end
+
+maybeRunStartupUpdateCheck = function(manual)
+    manual = manual == true
+    if startupUpdateCheckDone and not manual then
         return
     end
     if not settings or not settings.appSettings then
         return
     end
     if not (yal and yal.externalDatarefsPostStartupDone) then
+        if manual then
+            maybeInitUpdatePopupWindow()
+            if updatePopupComponent and updatePopupComponent.setPayload then
+                updatePopupComponent:setPayload({
+                    kind = "maintenance",
+                    mode = "status",
+                    title = "Updates & Maintenance",
+                    lines = { "YAL is still initializing. Try again in a few seconds." },
+                    okLabel = "OK",
+                })
+            end
+        end
         return
     end
     local now = os.time() or 0
-    if startupUpdateCheckEarliest > 0 and now < startupUpdateCheckEarliest then
+    if not manual and startupUpdateCheckEarliest > 0 and now < startupUpdateCheckEarliest then
         return
     end
     local ziboRelease = helpers.getLatchedZiboRelease()
     local lvlupRelease = helpers.getLatchedLevelUpRelease()
     local lvlupFm = helpers.getLatchedLevelUpFm()
     local isLevelUp = helpers.isLevelUp()
+    detect_vnav_descent_package_target()
     if isLevelUp then
         helpers.logInfoTS(string.format(
             "LevelUp detected (release %s, flight model %s)",
@@ -757,7 +1435,7 @@ local function maybeRunStartupUpdateCheck()
             tostring((normalize_zibo_release(ziboRelease) ~= "") and normalize_zibo_release(ziboRelease) or "?")
         ))
     end
-    if tonumber(settings.appSettings[def.CONFIGAUTOUPDATECHECK] or 0) ~= def.ON then
+    if not manual and tonumber(settings.appSettings[def.CONFIGAUTOUPDATECHECK] or 0) ~= def.ON then
         startupUpdateCheckDone = true
         startupUpdateCheckPerformed = true
         helpers.logInfoTS("Startup update check skipped (setting OFF)")
@@ -766,7 +1444,7 @@ local function maybeRunStartupUpdateCheck()
     if not helpers.isZibo() then
         return
     end
-    if yal and yal.isReloadWithinSession then
+    if not manual and yal and yal.isReloadWithinSession then
         startupUpdateCheckDone = true
         startupUpdateCheckPerformed = true
         helpers.logInfoTS("Startup update check skipped (SASL reload within session)")
@@ -775,6 +1453,8 @@ local function maybeRunStartupUpdateCheck()
 
     startupUpdateCheckDone = true
     startupUpdateCheckPerformed = true
+
+    local vnavInspection = inspect_vnav_descent_package(helpers.vnavDescentPackageTarget)
 
     local showBetaUpdates = tonumber(settings.appSettings[def.CONFIGSHOWBETAUPDATES] or 0) == def.ON
     local installedPrerelease = is_yal_beta_version()
@@ -823,11 +1503,12 @@ local function maybeRunStartupUpdateCheck()
         current = tostring(def.VERSION or ""),
         installBeta = checkBeta,
         installKind = checkBeta and "beta" or "stable",
+        stableSwitchAvailable = yalStableDowngradeAvailable,
         installVersion = yalSelectedVersion,
         installLabel = checkBeta and "Install YAL Beta" or "Install YAL Stable",
     }
     yalInfo.ignoreVersion = choose_yal_ignore_version(yalInfo)
-    yalInfo.ignored = is_ignored_update(yalInfo.ignoreVersion, ignoredYalVersion)
+    yalInfo.ignored = is_ignored_update(yalInfo.ignoreVersion, ignoredYalVersion, "yal")
     yalInfo.available = yalDetectedAvailable and not yalInfo.ignored
 
     local ziboInfo = {
@@ -840,7 +1521,7 @@ local function maybeRunStartupUpdateCheck()
         levelUpFlightModel = lvlupFm,
         ignoreVersion = ziboLatest,
     }
-    ziboInfo.ignored = is_ignored_update(ziboInfo.ignoreVersion, ignoredZiboVersion)
+    ziboInfo.ignored = is_ignored_update(ziboInfo.ignoreVersion, ignoredZiboVersion, "zibo")
     ziboInfo.available = ziboDetectedAvailable and not ziboInfo.ignored
 
     if yalInfo.ignored then
@@ -863,12 +1544,19 @@ local function maybeRunStartupUpdateCheck()
         zibo = ziboInfo,
     }
 
+    if manual then
+        helpers.logInfoTS("Manual update and maintenance check completed")
+        set_update_maintenance_payload(vnavInspection)
+        return
+    end
+
     if not yalInfo.available and not ziboInfo.available then
         if yalInfo.ignored or ziboInfo.ignored then
             helpers.logInfoTS("Startup update check: all available updates ignored")
         else
             helpers.logInfoTS("Startup update check: no updates available")
         end
+        show_vnav_descent_status(false, vnavInspection)
         return
     end
 
@@ -886,8 +1574,10 @@ local function maybeRunStartupUpdateCheck()
     end
 end
 
--- ensure setup window (and its command/menu) is constructed early
+-- ensure setup and maintenance windows (and their menus) are constructed early
 maybeInitSetupWindow()
+maybeInitUpdatePopupWindow()
+maybeInitSupportWindow()
 
 local oneSecTimer = sasl.createTimer()
 local waitstep = def.LONGWAIT
@@ -922,6 +1612,8 @@ if helpers.isZibo() then
     maybeInitSetupWindow()
     maybeInitTaxiWindow()
     if menu_settings then sasl.enableMenuItem(yal.menu_main , menu_settings , def.ON) end
+    if menu_updates then sasl.enableMenuItem(yal.menu_main, menu_updates, def.ON) end
+    if menu_support then sasl.enableMenuItem(yal.menu_main, menu_support, def.ON) end
     yal.initializeScript()
     armStartupUpdateCheck()
     maybeInitDebugOverlay()
@@ -930,6 +1622,8 @@ if helpers.isZibo() then
 else
     helpers.logInfoTS("No Zibo Mod detected on initial plugin load. Plugin functionality currently inactive.")
     if menu_settings then sasl.enableMenuItem(yal.menu_main , menu_settings , def.OFF) end
+    if menu_updates then sasl.enableMenuItem(yal.menu_main, menu_updates, def.OFF) end
+    if menu_support then sasl.enableMenuItem(yal.menu_main, menu_support, def.OFF) end
     yal.enableMenus(def.OFF)
     sasl.stopTimer(oneSecTimer)
     if setupWindow then setupWindow:setIsVisible(false) end
@@ -937,9 +1631,11 @@ else
     if taxiPopupWindow then taxiPopupWindow:setIsVisible(false) end
     if trimPopupWindow then trimPopupWindow:setIsVisible(false) end
     if updatePopupWindow then updatePopupWindow:setIsVisible(false) end
+    if supportWindow then supportWindow:setIsVisible(false) end
 end
 
 function onAirportLoaded(flightNumber)
+    if yal and yal.conditionalSpeech then yal.conditionalSpeech:clear() end
     helpers.logInfoTS(string.format("Airport loaded: Flight #%s, Aircraft: %s", flightNumber, sasl.getAircraft()))
     if autoUnicom and autoUnicom.rebaseline then
         autoUnicom.rebaseline()
@@ -951,6 +1647,8 @@ function onAirportLoaded(flightNumber)
         maybeInitSetupWindow()
         maybeInitTaxiWindow()
         if menu_settings then sasl.enableMenuItem(yal.menu_main , menu_settings , def.ON) end
+        if menu_updates then sasl.enableMenuItem(yal.menu_main, menu_updates, def.ON) end
+        if menu_support then sasl.enableMenuItem(yal.menu_main, menu_support, def.ON) end
         yal.initializeScript()
         armStartupUpdateCheck()
         maybeInitDebugOverlay()
@@ -959,6 +1657,8 @@ function onAirportLoaded(flightNumber)
     else
         helpers.logInfoTS("No Zibo Mod detected after airport load. Plugin functionality will remain inactive.")
         if menu_settings then sasl.enableMenuItem(yal.menu_main, menu_settings, def.OFF) end
+        if menu_updates then sasl.enableMenuItem(yal.menu_main, menu_updates, def.OFF) end
+        if menu_support then sasl.enableMenuItem(yal.menu_main, menu_support, def.OFF) end
         sasl.stopTimer(oneSecTimer)
         yal.enableMenus(def.OFF)  
         if setupWindow then setupWindow:setIsVisible(false) end
@@ -966,11 +1666,26 @@ function onAirportLoaded(flightNumber)
         if taxiPopupWindow then taxiPopupWindow:setIsVisible(false) end
         if trimPopupWindow then trimPopupWindow:setIsVisible(false) end
         if updatePopupWindow then updatePopupWindow:setIsVisible(false) end
+        if supportWindow then supportWindow:setIsVisible(false) end
     end
 end
 
+function onPlaneUnloaded()
+    if yal and yal.shutdownConditionalSpeech then yal.shutdownConditionalSpeech() end
+end
+
+function onModuleShutdown()
+    if yal and yal.shutdownConditionalSpeech then yal.shutdownConditionalSpeech() end
+end
+
+function onModuleDone()
+    if yal and yal.shutdownConditionalSpeech then yal.shutdownConditionalSpeech() end
+end
+
 function update()
+    if yal and yal.refreshConditionalSpeech then yal.refreshConditionalSpeech() end
     if helpers.isZibo() then
+        yal.updateApuStartState()
         maybeInitDebugOverlay()
         local autoUnicomConfigured = settings and settings.appSettings
             and tonumber(settings.appSettings[def.CONFIGIVAOAUTOUNICOM] or 0) == def.ON
@@ -1052,6 +1767,12 @@ function update()
         end
         if trimPopupComponent and trimPopupComponent.tick then
             trimPopupComponent:tick()
+        end
+        if yal and yal.updatePauseTodRuntime then
+            yal.updatePauseTodRuntime()
+        end
+        if yal and yal.updatePeriodicAutoSaveRuntime then
+            yal.updatePeriodicAutoSaveRuntime()
         end
         local current_elapsed_time = sasl.getElapsedSeconds(oneSecTimer)
         local forceImmediateCycle = yal and yal.forceImmediateCycle == true

@@ -77,7 +77,6 @@ VR.config = {
     { dataref = "lrecircfanpos", temp = "lrecircfanpostemp", check = simple_check, format = function(v) return v == def.ON and "Left Recirculating Fan On" or "Left Recirculating Fan Off" end },
     { dataref = "rrecircfanpos", temp = "rrecircfanpostemp", check = simple_check, format = function(v) return v == def.ON and "Right Recirculating Fan On" or "Right Recirculating Fan Off" end },
     { dataref = "bleedairapupos", temp = "bleedairapupostemp", check = simple_check, format = function(v) return v == def.ON and "A P U Bleed Air On" or "A P U Bleed Air Off" end },
-    { dataref = "apustarterpos", temp = "apustarterpostemp", check = simple_check, format = function(v, P) if P.apurunning() > def.APUOFF then return "A P U Started" else return "A P U Shutting Down" end end },
     { dataref = "gearhandlepos", temp = "gearhandlepostemp", check = simple_check, format = function(v)
         if v == def.GEARUP then return "Landing Gear Up" elseif v == def.GEAROFF then return "Landing Gear Lever Off" elseif v == def.GEARDOWN then return "Landing Gear Down" end
     end },
@@ -105,8 +104,16 @@ VR.config = {
     { dataref = "apfacloccapturedstat", temp = "apfacloccapturedstattemp", check = simple_check, format = function(v) if v == def.CAPTURED then return "F A C Localizer Captured" end end },
     { dataref = "aplpvgscapturedstat", temp = "aplpvgscapturedstattemp", check = simple_check, condition = function(P) return get(P.lpvinstalled) == def.ON end, format = function(v) if v == def.CAPTURED then return "L P V Glide Slope Captured" end end },
     { dataref = "aplpvloccapturedstat", temp = "aplpvloccapturedstattemp", check = simple_check, condition = function(P) return get(P.lpvinstalled) == def.ON end, format = function(v) if v == def.CAPTURED then return "L P V Localizer Captured" end end },
-    { dataref = "apglsgscapturedstat", temp = "apglsgscapturedstattemp", check = simple_check, condition = function(P) return get(P.lpvinstalled) == def.ON end, format = function(v) if v == def.CAPTURED then return "G L S Glide Slope Captured" end end },
-    { dataref = "apglsloccapturedstat", temp = "apglsloccapturedstattemp", check = simple_check, condition = function(P) return get(P.lpvinstalled) == def.ON end, format = function(v) if v == def.CAPTURED then return "G L S Localizer Captured" end end },
+    { dataref = "apglsgscapturedstat", temp = "apglsgscapturedstattemp", check = simple_check,
+      condition = function(P) return get(P.lpvinstalled) == def.ON or helpers.isScatMmrSelected(1, true) end,
+      format = function(v) if v == def.CAPTURED then
+          return helpers.isScatMmrSelected(1, true) and "S C A T One Glide Path Captured" or "G L S Glide Slope Captured"
+      end end },
+    { dataref = "apglsloccapturedstat", temp = "apglsloccapturedstattemp", check = simple_check,
+      condition = function(P) return get(P.lpvinstalled) == def.ON or helpers.isScatMmrSelected(1, true) end,
+      format = function(v) if v == def.CAPTURED then
+          return helpers.isScatMmrSelected(1, true) and "S C A T One Localizer Captured" or "G L S Localizer Captured"
+      end end },
 
     -- ## Debounce Checks ##
     { dataref = "cabincruisealt", temp1 = "cabincruisealttemp", temp2 = "cabincruisealttemp2", check = debounce_check, format = function(v) return "Cabin Cruise Altitude " .. tostring(v) end },
@@ -243,14 +250,27 @@ local function get_current_baro_inhg(P)
     return value and helpers.roundnumber(value, 4) or value
 end
 
+local function format_fuel_quantity(value, unit)
+    local amount = tonumber(value)
+    if not amount then return nil end
+    return "Fuel quantity " .. string.format("%.0f", helpers.roundnumber(amount)) .. " " .. unit
+end
+
+VR.formatFuelQuantity = format_fuel_quantity
+
 --------------------------------------------------------------------------------------------------------------
 local function complex_check(P)
     -- Fuel Check (with threshold)
     if (math.abs(get(P.totalfuellbs) - P.totalfuellbstemp) > 200) then
         if (get(P.totalfuellbs) ~= P.totalfuellbstemp2) then P.totalfuellbstemp2 = get(P.totalfuellbs)
         else
-            if (get(P.fuelunit) == def.LBS) then P.commandtableentry(def.TEXT, "Fuel quantity " .. tostring(get(P.totalfuellbs)) .. " pounds")
-            else P.commandtableentry(def.TEXT, "Fuel quantity " .. tostring(get(P.totalfuelkgs)) .. " kilograms") end
+            local message
+            if (get(P.fuelunit) == def.LBS) then
+                message = format_fuel_quantity(get(P.totalfuellbs), "pounds")
+            else
+                message = format_fuel_quantity(get(P.totalfuelkgs), "kilograms")
+            end
+            if message then P.commandtableentry(def.TEXT, message) end
             P.totalfuellbstemp = get(P.totalfuellbs)
         end
     else P.totalfuellbstemp = get(P.totalfuellbs) end
@@ -335,9 +355,11 @@ local function complex_check(P)
         local cptVal = get(P.mmrcptactvalue)
         local foVal = get(P.mmrfoactvalue)
 
-        local function formatMMR(mode, val)
+        local function formatMMR(mode, val, side)
             if mode == def.MMRILS or mode == def.MMRLOC or mode == def.MMRVOR then
                 return helpers.addspaces(helpers.formatILSFrequency(val))
+            elseif mode == def.MMRGLS and helpers.isScatMmrSelected(side) then
+                return helpers.addspaces(string.format("%05d", val))
             else
                 return tostring(val)
             end
@@ -354,7 +376,8 @@ local function complex_check(P)
                 if cptMode == def.MMRILS then
                     P.commandtableentry(def.TEXT, "Both M M R I L S " .. formatMMR(cptMode, cptVal))
                 elseif cptMode == def.MMRGLS then
-                    P.commandtableentry(def.TEXT, "Both M M R G L S Channel " .. formatMMR(cptMode, cptVal))
+                    local label = helpers.isScatMmrSelected(1) and "S C A T One" or "G L S"
+                    P.commandtableentry(def.TEXT, "Both M M R " .. label .. " Channel " .. formatMMR(cptMode, cptVal, 1))
                 elseif cptMode == def.MMRLPV then
                     P.commandtableentry(def.TEXT, "Both M M R L P V Channel " .. formatMMR(cptMode, cptVal))
                 else
@@ -366,7 +389,8 @@ local function complex_check(P)
                     if cptMode == def.MMRILS then
                         P.commandtableentry(def.TEXT, "Captain M M R I L S " .. formatMMR(cptMode, cptVal))
                     elseif cptMode == def.MMRGLS then
-                        P.commandtableentry(def.TEXT, "Captain M M R G L S Channel " .. formatMMR(cptMode, cptVal))
+                        local label = helpers.isScatMmrSelected(1) and "S C A T One" or "G L S"
+                        P.commandtableentry(def.TEXT, "Captain M M R " .. label .. " Channel " .. formatMMR(cptMode, cptVal, 1))
                     elseif cptMode == def.MMRLPV then
                         P.commandtableentry(def.TEXT, "Captain M M R L P V Channel " .. formatMMR(cptMode, cptVal))
                     elseif cptMode == def.MMRVOR then
@@ -378,7 +402,8 @@ local function complex_check(P)
                     if foMode == def.MMRILS then
                         P.commandtableentry(def.TEXT, "Copilot M M R I L S " .. formatMMR(foMode, foVal))
                     elseif foMode == def.MMRGLS then
-                        P.commandtableentry(def.TEXT, "Copilot M M R G L S Channel " .. formatMMR(foMode, foVal))
+                        local label = helpers.isScatMmrSelected(2) and "S C A T One" or "G L S"
+                        P.commandtableentry(def.TEXT, "Copilot M M R " .. label .. " Channel " .. formatMMR(foMode, foVal, 2))
                     elseif foMode == def.MMRLPV then
                         P.commandtableentry(def.TEXT, "Copilot M M R L P V Channel " .. formatMMR(foMode, foVal))
                     elseif foMode == def.MMRVOR then
@@ -446,7 +471,8 @@ local function complex_check(P)
                 elseif ((get(P.aplpvgscapturedstat) == def.ARMED) and (get(P.aplpvloccapturedstat) == def.ARMED)) then
                     P.commandtableentry(def.TEXT, "L P V Approach Armed")
                 elseif ((get(P.apglsgscapturedstat) == def.ARMED) and (get(P.apglsloccapturedstat) == def.ARMED)) then
-                    P.commandtableentry(def.TEXT, "G L S Approach Armed")
+                    local label = helpers.isScatMmrSelected(1, true) and "S C A T One" or "G L S"
+                    P.commandtableentry(def.TEXT, label .. " Approach Armed")
                 elseif ((get(P.apfacgscapturedstat) == def.ARMED) and (get(P.apfacloccapturedstat) == def.ARMED)) then
                     P.commandtableentry(def.TEXT, "F A C / G P Approach Armed")
                 end
@@ -491,7 +517,10 @@ local function complex_check(P)
         elseif (get(P.atarmpos) == def.ON and get(P.atn1stat) ~= def.ON and get(P.atspeedstat) ~= def.ON) then P.commandtableentry(def.TEXT, "Speed Intervention Off") end
     end
     if simple_check(get(P.apflarestat), "apflarestattemp", P) or simple_check(get(P.aprolloutstat), "aprolloutstattemp", P) then
-        if get(P.apflarestat) == def.ON and get(P.aprolloutstat) == def.ON then P.commandtableentry(def.TEXT, "Autoland Armed") end
+        if get(P.apflarestat) == def.ON and get(P.aprolloutstat) == def.ON
+            and not helpers.isScatMmrSelected(1, true) and not helpers.isScatMmrSelected(2, true) then
+            P.commandtableentry(def.TEXT, "Autoland Armed")
+        end
     end
     
 end
@@ -499,6 +528,7 @@ end
 --------------------------------------------------------------------------------------------------------------
 function VR.initialize(P)
     helpers.logInfoTS("YAL: Initializing all variables for voice readback.")
+    P.takeApuStartReadback()
     
     -- Initialize all variables from the config table
     for _, config in ipairs(VR.config) do
@@ -548,6 +578,8 @@ end
 
 --------------------------------------------------------------------------------------------------------------
 function VR.run(P)
+    local apuMessage = P.takeApuStartReadback()
+    if apuMessage then P.commandtableentry(def.TEXT, apuMessage) end
     for _, config in ipairs(VR.config) do
         if not (config.condition and not config.condition(P)) then
             if config.check == simple_check then

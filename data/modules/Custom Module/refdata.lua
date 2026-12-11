@@ -10,17 +10,26 @@ local S = {
     probeCountdown = 0,
     apiVersion = nil,
     categories = {},
-    seq = { apt = 0, rnw = 0, landing_nav = 0, cifp = 0 },
+    seq = { nav = 0, fix = 0, apt = 0, rnw = 0, landing_nav = 0, cifp = 0 },
     lastActiveKey = nil,
-    adapterCache = { apt = {}, rnw = {}, cifp = {} },
+    adapterCache = { nav = {}, fix = {}, apt = {}, rnw = {}, cifp = {} },
+    stationNameRetryAt = {},
     logged = {}
 }
 
 local MAX_CIFP_LINES = 5000
 local MIN_EFFECTIVE_NAVDATA_API_VERSION = 3
+local MIN_STATION_NAME_API_VERSION = 4
+local STATION_NAME_RETRY_SECONDS = 5
 local LANDING_NAV_REJECT_SCORE = -1000000
 local MIN_APPROACH_REF_API_VERSION = 1
 local APPROACH_REF_READ_ATTEMPTS = 3
+local NAV_WAYPOINT_MATCH_MAX_NM = 5
+local APPROACH_REF_V2_COURSE_ONLY_TYPES = {
+    NDB = true,
+    VOR = true,
+    VDM = true
+}
 local APPROACH_REF_FIELDS = {
     "api_version", "update_seq", "selected", "nav_valid", "course_valid",
     "procedure_id", "procedure_type", "resolved_nav_kind", "airport", "runway", "nav_ident",
@@ -28,6 +37,17 @@ local APPROACH_REF_FIELDS = {
     "has_dme", "dme_ident", "dme_frequency_raw",
     "support_nav_valid", "support_nav_ident", "support_nav_kind", "support_nav_role",
     "support_nav_frequency_raw"
+}
+local APPROACH_REF_V3_FIELDS = {
+    "procedure_class_valid", "rnp_ar", "ian_eligible"
+}
+local APPROACH_REF_SCAT_FIELDS = {
+    "scat_selected", "scat_available", "scat_ident", "scat_channel", "scat_course_mag"
+}
+local APPROACH_REF_GENERATED_FIELDS = {
+    "selection_origin", "generated_final_id", "generated_final_valid",
+    "generated_final_course_true_deg", "generated_ian_capable", "generated_mcp_course_valid",
+    "generated_mcp_course_mag_deg", "generated_fac_display_mask", "generated_gp_display_mask"
 }
 
 local STATUS_NAMES = {
@@ -144,6 +164,15 @@ local function cleanText(value)
         text = S.helpers.cleanstring(text)
     end
     return string.upper(text)
+end
+
+local function approachRefText(value)
+    -- Protocol tokens include meaningful '-' and '_' (SCAT-I, J22-Z, LOC_GS).
+    local text = stripNulls(value)
+    local first, last = 1, #text
+    while first <= last and string.byte(text, first) <= 32 do first = first + 1 end
+    while last >= first and string.byte(text, last) <= 32 do last = last - 1 end
+    return string.upper(string.sub(text, first, last))
 end
 
 local function upperText(value)
@@ -317,11 +346,19 @@ local function approachRefBindings()
             return nil, "missing_" .. field
         end
     end
+    local version = tonumber(readNumber(refs.api_version)) or 0
+    if version >= 3 then
+        for _, field in ipairs(APPROACH_REF_V3_FIELDS) do
+            if not refs[field] or not isProperty(refs[field]) then
+                return nil, "missing_" .. field
+            end
+        end
+    end
     return refs, nil
 end
 
 local function approachRefNavType(snapshot)
-    local kind = cleanText(snapshot and snapshot.resolved_nav_kind or "")
+    local kind = approachRefText(snapshot and snapshot.resolved_nav_kind or "")
     if kind == "ILS" then return def.NAVTYPEILS end
     if kind == "IGS" then return def.NAVTYPEIGS end
     if kind == "LOC" or kind == "LOC_GS" then return def.NAVTYPELOC end
@@ -330,13 +367,20 @@ local function approachRefNavType(snapshot)
     if kind == "LPV" then return def.NAVTYPELPV end
     if kind == "LP" then return def.NAVTYPERNAV end
 
-    local procedureType = cleanText(snapshot and snapshot.procedure_type or "")
+    local procedureType = approachRefText(snapshot and snapshot.procedure_type or "")
     if procedureType == "ILS" then return def.NAVTYPEILS end
     if procedureType == "LOC" then return def.NAVTYPELOC end
     if procedureType == "LDA" then return def.NAVTYPELDA end
     if procedureType == "GLS" then return def.NAVTYPEGLS end
+    if procedureType == "SCAT-I" then return def.NAVTYPEGLS end
     if procedureType == "RNAV" then return def.NAVTYPERNAV end
     return nil
+end
+
+local function isApproachRefV2CourseOnlyType(snapshot)
+    local version = tonumber(snapshot and snapshot.api_version) or 0
+    local procedureType = approachRefText(snapshot and snapshot.procedure_type or "")
+    return version >= 2 and APPROACH_REF_V2_COURSE_ONLY_TYPES[procedureType] == true
 end
 
 local function readApproachRefSnapshot(refs)
@@ -353,32 +397,85 @@ local function readApproachRefSnapshot(refs)
                 return value
             end
 
+            local apiVersion = number("api_version")
             local snapshot = {
-                api_version = number("api_version"),
+                api_version = apiVersion,
                 update_seq = seqBefore,
                 selected = boolValue(number("selected")),
                 nav_valid = boolValue(number("nav_valid")),
                 course_valid = boolValue(number("course_valid")),
-                procedure_id = cleanText(readString(refs.procedure_id)),
-                procedure_type = cleanText(readString(refs.procedure_type)),
-                resolved_nav_kind = cleanText(readString(refs.resolved_nav_kind)),
-                airport = cleanText(readString(refs.airport)),
-                runway = cleanText(readString(refs.runway)),
-                nav_ident = cleanText(readString(refs.nav_ident)),
+                procedure_id = approachRefText(readString(refs.procedure_id)),
+                procedure_type = approachRefText(readString(refs.procedure_type)),
+                resolved_nav_kind = approachRefText(readString(refs.resolved_nav_kind)),
+                airport = approachRefText(readString(refs.airport)),
+                runway = approachRefText(readString(refs.runway)),
+                nav_ident = approachRefText(readString(refs.nav_ident)),
                 frequency_raw = number("frequency_raw"),
                 frequency_mhz = number("frequency_mhz"),
                 channel = number("channel"),
                 course_deg = number("course_deg"),
-                course_reference = cleanText(readString(refs.course_reference)),
+                course_reference = approachRefText(readString(refs.course_reference)),
                 has_dme = boolValue(number("has_dme")),
-                dme_ident = cleanText(readString(refs.dme_ident)),
+                dme_ident = approachRefText(readString(refs.dme_ident)),
                 dme_frequency_raw = number("dme_frequency_raw"),
                 support_nav_valid = boolValue(number("support_nav_valid")),
-                support_nav_ident = cleanText(readString(refs.support_nav_ident)),
-                support_nav_kind = cleanText(readString(refs.support_nav_kind)),
+                support_nav_ident = approachRefText(readString(refs.support_nav_ident)),
+                support_nav_kind = approachRefText(readString(refs.support_nav_kind)),
                 support_nav_role = string.lower(tostring(readString(refs.support_nav_role) or "")):gsub("%s+", ""),
                 support_nav_frequency_raw = number("support_nav_frequency_raw")
             }
+            if (tonumber(apiVersion) or 0) >= 3 then
+                snapshot.procedure_class_valid = boolValue(number("procedure_class_valid"))
+                snapshot.rnp_ar = boolValue(number("rnp_ar"))
+                snapshot.ian_eligible = boolValue(number("ian_eligible"))
+            else
+                snapshot.procedure_class_valid = false
+                snapshot.rnp_ar = false
+                snapshot.ian_eligible = false
+            end
+            snapshot.scat_fields_available = (tonumber(apiVersion) or 0) >= 3
+            for _, field in ipairs(APPROACH_REF_SCAT_FIELDS) do
+                if not refs[field] or not isProperty(refs[field]) then
+                    snapshot.scat_fields_available = false
+                end
+            end
+            snapshot.scat_selected, snapshot.scat_available = false, false
+            snapshot.scat_ident, snapshot.scat_channel, snapshot.scat_course_mag = "", 0, 0
+            if snapshot.scat_fields_available then
+                snapshot.scat_selected = boolValue(number("scat_selected"))
+                snapshot.scat_available = boolValue(number("scat_available"))
+                snapshot.scat_ident = approachRefText(readString(refs.scat_ident))
+                snapshot.scat_channel = number("scat_channel")
+                snapshot.scat_course_mag = number("scat_course_mag")
+            end
+
+            snapshot.generated_fields_available = (tonumber(apiVersion) or 0) >= 4
+            for _, field in ipairs(APPROACH_REF_GENERATED_FIELDS) do
+                if not refs[field] or not isProperty(refs[field]) then
+                    snapshot.generated_fields_available = false
+                end
+            end
+            if snapshot.generated_fields_available then
+                snapshot.selection_origin = approachRefText(readString(refs.selection_origin))
+                -- Opaque identity: retain case, punctuation and geometry bytes.
+                snapshot.generated_final_id = readString(refs.generated_final_id)
+                snapshot.generated_fields_readable = true
+                for _, field in ipairs(APPROACH_REF_GENERATED_FIELDS) do
+                    if field ~= "selection_origin" and field ~= "generated_final_id" then
+                        local value = readNumber(refs[field])
+                        if not value or value ~= value or value == math.huge or value == -math.huge then
+                            snapshot.generated_fields_readable = false
+                        end
+                        snapshot[field] = value
+                    end
+                end
+                for _, field in ipairs({ "generated_final_valid", "generated_ian_capable", "generated_mcp_course_valid" }) do
+                    if snapshot[field] ~= 0 and snapshot[field] ~= 1 then
+                        snapshot.generated_fields_readable = false
+                    end
+                    snapshot[field] = snapshot[field] == 1
+                end
+            end
 
             local seqAfterRaw = readNumber(refs.update_seq)
             local seqAfter = seqAfterRaw and math.floor(seqAfterRaw + 0.5) or nil
@@ -390,10 +487,37 @@ local function readApproachRefSnapshot(refs)
     return nil, "unstable_snapshot"
 end
 
+local function approachRefGeneratedGroupValid(snapshot)
+    if not snapshot.generated_fields_available or not snapshot.generated_fields_readable then return false end
+    local origin, id = snapshot.selection_origin, snapshot.generated_final_id
+    if origin ~= "" and origin ~= "CIFP_PROCEDURE" and origin ~= "FMC_RUNWAY_ONLY"
+        and origin ~= "FMC_RUNWAY_EXTENSION" then return false end
+    if not snapshot.selected and origin ~= "" then return false end
+    local course = snapshot.generated_final_course_true_deg
+    local mcp = snapshot.generated_mcp_course_mag_deg
+    local fac, gp = snapshot.generated_fac_display_mask, snapshot.generated_gp_display_mask
+    if course < 0 or course >= 360 or mcp < 0 or mcp >= 360 or mcp % 1 ~= 0
+        or fac < 0 or fac > 3 or fac % 1 ~= 0 or gp < 0 or gp > 3 or gp % 1 ~= 0 then return false end
+    if not snapshot.generated_final_valid then
+        return id == "" and course == 0 and not snapshot.generated_ian_capable
+            and not snapshot.generated_mcp_course_valid and mcp == 0 and fac == 0 and gp == 0
+            and origin ~= "FMC_RUNWAY_EXTENSION"
+    end
+    if not snapshot.selected or origin ~= "FMC_RUNWAY_EXTENSION" or id == "" then return false end
+    if not snapshot.generated_mcp_course_valid and mcp ~= 0 then return false end
+    if (snapshot.generated_mcp_course_valid or fac ~= 0 or gp ~= 0)
+        and not snapshot.generated_ian_capable then return false end
+    return true
+end
+
 local function approachRefSnapshotValid(snapshot)
     if not snapshot or (tonumber(snapshot.api_version) or 0) < MIN_APPROACH_REF_API_VERSION then
         return false, "version"
     end
+    -- A malformed optional extension cannot authorize generated-final work;
+    -- it does not change the legacy fields' independent validity contract.
+    snapshot.generated_group_valid = (tonumber(snapshot.api_version) or 0) >= 4
+        and approachRefGeneratedGroupValid(snapshot)
 
     local frequency = tonumber(snapshot.frequency_raw) or 0
     local frequencyMhz = tonumber(snapshot.frequency_mhz) or 0
@@ -401,9 +525,27 @@ local function approachRefSnapshotValid(snapshot)
     local course = tonumber(snapshot.course_deg) or 0
     local dmeFrequency = tonumber(snapshot.dme_frequency_raw) or 0
     local supportFrequency = tonumber(snapshot.support_nav_frequency_raw) or 0
+    local scatChannel = tonumber(snapshot.scat_channel) or 0
+    local scatCourse = tonumber(snapshot.scat_course_mag) or 0
+    local scatIdent = snapshot.scat_ident or ""
+    if snapshot.scat_available then
+        if not snapshot.scat_fields_available or not snapshot.scat_selected
+            or not snapshot.selected or snapshot.procedure_type ~= "SCAT-I"
+            or not snapshot.procedure_class_valid or (tonumber(snapshot.api_version) or 0) < 3
+            or scatIdent == "" or scatChannel < 1000 or scatChannel > 9999
+            or scatChannel % 1 ~= 0 or scatCourse < 0 or scatCourse >= 360 or scatCourse % 1 ~= 0 then
+            return false, "scat_target"
+        end
+    elseif scatIdent ~= "" or scatChannel ~= 0 or scatCourse ~= 0 then
+        return false, "nonempty_unavailable_scat"
+    end
+    if snapshot.scat_selected and (not snapshot.selected or snapshot.procedure_type ~= "SCAT-I") then
+        return false, "scat_selection"
+    end
 
     if not snapshot.selected then
         if snapshot.nav_valid or snapshot.course_valid or snapshot.has_dme or snapshot.support_nav_valid
+            or snapshot.procedure_class_valid or snapshot.rnp_ar or snapshot.ian_eligible
             or snapshot.procedure_id ~= "" or snapshot.procedure_type ~= ""
             or snapshot.resolved_nav_kind ~= "" or snapshot.airport ~= "" or snapshot.runway ~= ""
             or snapshot.nav_ident ~= "" or frequency ~= 0 or frequencyMhz ~= 0 or channel ~= 0
@@ -421,7 +563,24 @@ local function approachRefSnapshotValid(snapshot)
         return false, "selection_context"
     end
 
+    if APPROACH_REF_V2_COURSE_ONLY_TYPES[snapshot.procedure_type]
+        and (tonumber(snapshot.api_version) or 0) < 2 then
+        return false, "procedure_type_version"
+    end
+
+    if snapshot.procedure_class_valid then
+        if snapshot.rnp_ar and snapshot.ian_eligible then
+            return false, "procedure_class_conflict"
+        end
+    elseif snapshot.rnp_ar or snapshot.ian_eligible then
+        return false, "nonempty_invalid_procedure_class"
+    end
+
     snapshot.nav_type = approachRefNavType(snapshot)
+    snapshot.course_only_non_precision = isApproachRefV2CourseOnlyType(snapshot)
+    if snapshot.course_only_non_precision and snapshot.nav_valid then
+        return false, "course_only_primary"
+    end
     if snapshot.nav_valid then
         local kind = snapshot.resolved_nav_kind
         local isChannelKind = kind == "GLS" or kind == "LPV" or kind == "LP"
@@ -476,9 +635,22 @@ local function approachRefSnapshotValid(snapshot)
     return true, nil
 end
 
+function M.isApproachRefCourseOnlyNonPrecision(snapshot)
+    return isApproachRefV2CourseOnlyType(snapshot)
+        and snapshot.selected == true
+        and snapshot.nav_valid ~= true
+end
+
+function M.isApproachRefGeneratedFinal(snapshot)
+    return snapshot ~= nil and (tonumber(snapshot.api_version) or 0) >= 4
+        and snapshot.generated_group_valid == true and snapshot.selected == true
+        and snapshot.selection_origin == "FMC_RUNWAY_EXTENSION"
+        and snapshot.generated_final_valid == true and snapshot.procedure_type == "RNAV"
+end
+
 local function approachRefContextMatches(snapshot, context)
     context = context or {}
-    local selectedAppId = cleanText(context.selectedAppId or "")
+    local selectedAppId = approachRefText(context.selectedAppId or "")
     if selectedAppId == "------" then
         selectedAppId = ""
     end
@@ -498,7 +670,8 @@ local function approachRefContextMatches(snapshot, context)
 end
 
 local function approachRefToNavEntry(snapshot)
-    if not snapshot or not snapshot.nav_valid or not snapshot.nav_type then
+    local scat = snapshot and snapshot.scat_available == true
+    if not snapshot or (not snapshot.nav_valid and not scat) or not snapshot.nav_type then
         return nil
     end
 
@@ -507,10 +680,13 @@ local function approachRefToNavEntry(snapshot)
     entry[def.DESTICAO] = snapshot.airport
     entry[def.DESTRWY] = snapshot.runway
     entry[def.DESTNAVTYPE] = snapshot.nav_type
-    entry[def.DESTNAVID] = snapshot.nav_ident
-    entry[def.DESTFREQ] = (kind == "GLS" or kind == "LPV" or kind == "LP")
-        and (tonumber(snapshot.channel) or 0) or (tonumber(snapshot.frequency_raw) or 0)
-    entry[def.DESTCOURSE] = snapshot.course_valid and (tonumber(snapshot.course_deg) or 0) or nil
+    entry[def.DESTNAVID] = scat and snapshot.scat_ident or snapshot.nav_ident
+    entry[def.DESTFREQ] = scat and snapshot.scat_channel
+        or ((kind == "GLS" or kind == "LPV" or kind == "LP")
+            and (tonumber(snapshot.channel) or 0) or (tonumber(snapshot.frequency_raw) or 0))
+    entry[def.DESTCOURSE] = scat and snapshot.scat_course_mag
+        or snapshot.course_valid and (tonumber(snapshot.course_deg) or 0) or nil
+    entry.isScatI = scat
     entry[def.DESTNAVDME] = snapshot.has_dme == true
     entry[def.DESTDMEIDENT] = snapshot.has_dme and snapshot.dme_ident or ""
     entry[def.DESTDMEFREQ] = snapshot.has_dme and (tonumber(snapshot.dme_frequency_raw) or 0) or 0
@@ -635,6 +811,8 @@ local function probe()
         "Zibo Refdata Cache API connected version=" .. tostring(S.apiVersion or "n/a")
             .. " categories="
             .. table.concat({
+                categoryConnectSummary("nav"),
+                categoryConnectSummary("fix"),
                 categoryConnectSummary("apt"),
                 categoryConnectSummary("rnw"),
                 categoryConnectSummary("landing_nav"),
@@ -642,7 +820,7 @@ local function probe()
             }, " "),
         false
     )
-    for _, name in ipairs({ "apt", "rnw", "landing_nav", "cifp" }) do
+    for _, name in ipairs({ "nav", "fix", "apt", "rnw", "landing_nav", "cifp" }) do
         local cat = S.categories[name]
         if categoryAvailable(name) then
             logOnce(
@@ -805,9 +983,77 @@ local function queryApt(icao)
             elevation_ft = readNumber(q.elevation_ft),
             airport_type = readNumber(q.airport_type),
             has_ils = readNumber(q.has_ils),
-            max_rwy_ft = readNumber(q.max_rwy_ft)
+            max_rwy_ft = readNumber(q.max_rwy_ft),
+            station_name = apiVersionAtLeast(MIN_STATION_NAME_API_VERSION) and readString(q.station_name) or "",
+            station_name_valid = apiVersionAtLeast(MIN_STATION_NAME_API_VERSION)
+                and boolValue(readNumber(q.station_name_valid)) or false
         }
     end, "APT " .. icao)
+end
+
+local function queryNav(ident, matchIndex, silentStatus, regionFilter, airportFilter)
+    ident = cleanText(ident)
+    if ident == "" or #ident > 8 or ident:find("[^A-Z0-9]") then
+        return nil
+    end
+    return runQuery("nav", function(q)
+        writeString(q.ident, ident)
+        writeString(q.region_filter, cleanText(regionFilter))
+        writeString(q.airport_filter, cleanText(airportFilter))
+        writeNumber(q.match_index, tonumber(matchIndex) or 0)
+    end, function(q)
+        return {
+            ident = ident,
+            match_count = readNumber(q.match_count),
+            type = readNumber(q.type),
+            lat = readNumber(q.lat),
+            lon = readNumber(q.lon),
+            frequency = readNumber(q.frequency),
+            mag_var = readNumber(q.mag_var),
+            region = readString(q.region),
+            airport = readString(q.airport),
+            name = readString(q.name)
+        }
+    end, "NAV " .. ident .. " " .. tostring(matchIndex or 0), silentStatus)
+end
+
+local function queryFix(ident, matchIndex, silentStatus, regionFilter, airportFilter)
+    ident = cleanText(ident)
+    if ident == "" or #ident > 8 or ident:find("[^A-Z0-9]") then
+        return nil
+    end
+    return runQuery("fix", function(q)
+        writeString(q.ident, ident)
+        writeString(q.region_filter, cleanText(regionFilter))
+        writeString(q.airport_filter, cleanText(airportFilter))
+        writeNumber(q.match_index, tonumber(matchIndex) or 0)
+    end, function(q)
+        return {
+            ident = ident,
+            match_count = readNumber(q.match_count),
+            lat = readNumber(q.lat),
+            lon = readNumber(q.lon),
+            region = readString(q.region),
+            airport = readString(q.airport)
+        }
+    end, "FIX " .. ident .. " " .. tostring(matchIndex or 0), silentStatus)
+end
+
+local function navDistanceNm(entry, latitude, longitude)
+    latitude = tonumber(latitude)
+    longitude = tonumber(longitude)
+    if not entry or not latitude or not longitude then return nil end
+    local entryLat = tonumber(entry.lat)
+    local entryLon = tonumber(entry.lon)
+    if not entryLat or not entryLon then return nil end
+    if S.helpers and S.helpers.getdistance then
+        local ok, distance = pcall(S.helpers.getdistance, entryLat, entryLon, latitude, longitude)
+        if ok then return tonumber(distance) end
+    end
+    local latScale = math.cos(math.rad((entryLat + latitude) * 0.5))
+    local dx = (entryLon - longitude) * latScale * 60
+    local dy = (entryLat - latitude) * 60
+    return math.sqrt(dx * dx + dy * dy)
 end
 
 local function queryRnw(icao, runway)
@@ -848,6 +1094,13 @@ local function apiAirportEntry(icao, api)
     if not apiAirportValid(api) then
         return nil
     end
+    local airportType = tonumber(api.airport_type)
+    local elevation = tonumber(api.elevation_ft)
+    -- APT defaults to zero when header metadata is missing; sea level is valid.
+    if (airportType ~= 1 and airportType ~= 16 and airportType ~= 17)
+        or elevation == nil or elevation ~= elevation or math.abs(elevation) == math.huge then
+        elevation = nil
+    end
     return {
         icao = cleanText(icao),
         latitude = tonumber(api.lat),
@@ -855,10 +1108,12 @@ local function apiAirportEntry(icao, api)
         transition_altitude_ft = tonumber(api.transition_altitude_ft),
         transition_level_ft = tonumber(api.transition_level_ft),
         longest_runway_m = tonumber(api.longest_runway_m),
-        elevation_ft = tonumber(api.elevation_ft),
-        airport_type = tonumber(api.airport_type),
+        elevation_ft = elevation,
+        airport_type = airportType,
         has_ils = boolValue(api.has_ils),
         max_rwy_ft = tonumber(api.max_rwy_ft),
+        station_name = api.station_name_valid and cleanText(api.station_name) or "",
+        station_name_valid = api.station_name_valid == true and cleanText(api.station_name) ~= "",
         _source = "zibo_api"
     }
 end
@@ -1027,12 +1282,9 @@ local function queryCifpLines(icao)
     }
 end
 
-local function getApiCifpApproaches(icao)
+local function getApiCifpPayload(icao)
     icao = cleanText(icao)
     if not validIcao(icao) then
-        return nil
-    end
-    if not (S.helpers and S.helpers.parseCIFPLines) then
         return nil
     end
     if not ensureReady() or not categoryAvailable("cifp") then
@@ -1042,7 +1294,7 @@ local function getApiCifpApproaches(icao)
     S.adapterCache.cifp = S.adapterCache.cifp or {}
     if S.adapterCache.cifp[icao] ~= nil then
         local cached = S.adapterCache.cifp[icao]
-        return cached and cached.data or nil, cached and cached.payload or nil
+        return cached and cached.payload or nil
     end
 
     local payload = queryCifpLines(icao)
@@ -1051,16 +1303,24 @@ local function getApiCifpApproaches(icao)
         return nil
     end
 
-    local data = S.helpers.parseCIFPLines(icao, payload.lines, payload.source_path)
-    if not data then
-        S.adapterCache.cifp[icao] = false
-        return nil, payload
+    local data = nil
+    if S.helpers and S.helpers.parseCIFPLines then
+        data = S.helpers.parseCIFPLines(icao, payload.lines, payload.source_path)
     end
-
     S.adapterCache.cifp[icao] = {
         data = data,
         payload = payload
     }
+    return payload
+end
+
+local function getApiCifpApproaches(icao)
+    local payload = getApiCifpPayload(icao)
+    if not payload then
+        return nil
+    end
+    local cached = S.adapterCache.cifp and S.adapterCache.cifp[cleanText(icao)] or nil
+    local data = cached and cached.data or nil
     return data, payload
 end
 
@@ -1842,8 +2102,12 @@ function M.getApproachRefForContext(context)
             local valid, validationStatus = approachRefSnapshotValid(snapshot)
             if not valid then
                 lastStatus = "invalid_" .. tostring(validationStatus)
+                local scatSelected = snapshot.scat_selected or snapshot.procedure_type == "SCAT-I"
                 logOnce("approach-ref-" .. lastStatus,
-                    "Zibo Approach Ref API snapshot rejected, legacy SETILS fallback active: " .. lastStatus, false)
+                    "Zibo Approach Ref API snapshot rejected, "
+                        .. (scatSelected and "SCAT-I tuning blocked: " or "legacy SETILS fallback active: ")
+                        .. lastStatus, false)
+                if scatSelected then return nil, nil, "scat_invalid" end
                 break
             end
 
@@ -1861,13 +2125,16 @@ function M.getApproachRefForContext(context)
                 local entry = approachRefToNavEntry(snapshot)
                 local key = table.concat({
                     tostring(snapshot.update_seq), tostring(snapshot.selected), tostring(snapshot.nav_valid),
-                    tostring(snapshot.course_valid), snapshot.procedure_id, snapshot.airport,
-                    snapshot.runway, snapshot.resolved_nav_kind, snapshot.nav_ident
+                    tostring(snapshot.course_valid), snapshot.procedure_id, snapshot.procedure_type, snapshot.airport,
+                    snapshot.runway, snapshot.resolved_nav_kind, snapshot.nav_ident,
+                    tostring(snapshot.procedure_class_valid), tostring(snapshot.rnp_ar), tostring(snapshot.ian_eligible)
                 }, "|")
                 logOnce(
-                    "approach-ref-selected-" .. key,
+                    M.isApproachRefGeneratedFinal(snapshot) and "approach-ref-generated-selected"
+                        or "approach-ref-selected-" .. key,
                     "ApproachRefAdapter selected seq=" .. tostring(snapshot.update_seq)
                         .. " procedure=" .. tostring(snapshot.procedure_id)
+                        .. " procedureType=" .. tostring(snapshot.procedure_type)
                         .. " airport=" .. tostring(snapshot.airport)
                         .. " runway=" .. tostring(snapshot.runway)
                         .. " navValid=" .. tostring(snapshot.nav_valid)
@@ -1875,12 +2142,27 @@ function M.getApproachRefForContext(context)
                         .. " ident=" .. tostring(snapshot.nav_ident)
                         .. " courseValid=" .. tostring(snapshot.course_valid)
                         .. " course=" .. tostring(snapshot.course_deg)
-                        .. " reference=" .. tostring(snapshot.course_reference),
+                        .. " reference=" .. tostring(snapshot.course_reference)
+                        .. " procedureClassValid=" .. tostring(snapshot.procedure_class_valid)
+                        .. " rnpAr=" .. tostring(snapshot.rnp_ar)
+                        .. " ianEligible=" .. tostring(snapshot.ian_eligible)
+                        .. " courseOnlyNonPrecision=" .. tostring(snapshot.course_only_non_precision)
+                        .. " scatAvailable=" .. tostring(snapshot.scat_available)
+                        .. " scatChannel=" .. tostring(snapshot.scat_channel)
+                        .. " scatCourse=" .. tostring(snapshot.scat_course_mag)
+                        .. " generatedGroupValid=" .. tostring(snapshot.generated_group_valid)
+                        .. " selectionOrigin=" .. tostring(snapshot.selection_origin)
+                        .. " generatedMcpValid=" .. tostring(snapshot.generated_mcp_course_valid)
+                        .. " generatedMcpCourse=" .. tostring(snapshot.generated_mcp_course_mag_deg),
                     true
                 )
                 return snapshot, entry, "accepted"
             end
             lastStatus = "context_" .. tostring(contextStatus)
+            if snapshot.scat_selected or snapshot.procedure_type == "SCAT-I" then
+                logOnce("approach-ref-scat-context", "ApproachRefAdapter: SCAT-I tuning blocked: " .. lastStatus, false)
+                return nil, nil, "scat_invalid"
+            end
         else
             lastStatus = readStatus or lastStatus
         end
@@ -1901,7 +2183,8 @@ function M.initialize(yalRef, helpersRef)
     S.available = false
     S.probeCountdown = 0
     S.lastActiveKey = nil
-    S.adapterCache = { apt = {}, rnw = {}, cifp = {} }
+    S.adapterCache = { nav = {}, fix = {}, apt = {}, rnw = {}, cifp = {} }
+    S.stationNameRetryAt = {}
     probe()
     logApproachRefConnection()
     if S.helpers and S.helpers.configureCIFPProvider then
@@ -1910,6 +2193,100 @@ function M.initialize(yalRef, helpersRef)
             return data, payload and payload.source_path or nil
         end)
     end
+end
+
+function M.getNavByIdent(ident, latitude, longitude, regionFilter, airportFilter)
+    if not S.initialized then return nil end
+    ident = cleanText(ident)
+    if ident == "" or #ident > 8 or ident:find("[^A-Z0-9]") then return nil end
+    if not ensureReady() or not categoryAvailable("nav") then return nil end
+
+    latitude = tonumber(latitude)
+    longitude = tonumber(longitude)
+    local hasPosition = latitude ~= nil and longitude ~= nil
+        and latitude >= -90 and latitude <= 90 and longitude >= -180 and longitude <= 180
+    regionFilter = cleanText(regionFilter)
+    airportFilter = cleanText(airportFilter)
+    local cacheKey = ident .. "|" .. regionFilter .. "|" .. airportFilter
+    if hasPosition then
+        cacheKey = cacheKey .. string.format("|%.4f|%.4f", latitude, longitude)
+    end
+    S.adapterCache.nav = S.adapterCache.nav or {}
+    local cached = S.adapterCache.nav[cacheKey]
+    if cached then return cached end
+
+    local first = queryNav(ident, 0, true, regionFilter, airportFilter)
+    if not first then return nil end
+    local matchCount = math.max(0, math.floor(tonumber(first.match_count) or 0))
+    local best = first
+    local bestDistance = navDistanceNm(first, latitude, longitude)
+    if hasPosition then
+        for index = 1, math.min(matchCount - 1, 63) do
+            local candidate = queryNav(ident, index, true, regionFilter, airportFilter)
+            local distance = navDistanceNm(candidate, latitude, longitude)
+            if candidate and distance and (not bestDistance or distance < bestDistance) then
+                best = candidate
+                bestDistance = distance
+            end
+        end
+        if not bestDistance or bestDistance > NAV_WAYPOINT_MATCH_MAX_NM then
+            return nil
+        end
+    elseif matchCount ~= 1 then
+        return nil
+    end
+
+    best.distance_nm = bestDistance
+    best._source = "zibo_api"
+    S.adapterCache.nav[cacheKey] = best
+    return best
+end
+
+function M.getFixByIdent(ident, latitude, longitude, regionFilter, airportFilter)
+    if not S.initialized then return nil end
+    ident = cleanText(ident)
+    if ident == "" or #ident > 8 or ident:find("[^A-Z0-9]") then return nil end
+    if not ensureReady() or not categoryAvailable("fix") then return nil end
+
+    latitude = tonumber(latitude)
+    longitude = tonumber(longitude)
+    local hasPosition = latitude ~= nil and longitude ~= nil
+        and latitude >= -90 and latitude <= 90 and longitude >= -180 and longitude <= 180
+    regionFilter = cleanText(regionFilter)
+    airportFilter = cleanText(airportFilter)
+    local cacheKey = ident .. "|" .. regionFilter .. "|" .. airportFilter
+    if hasPosition then
+        cacheKey = cacheKey .. string.format("|%.4f|%.4f", latitude, longitude)
+    end
+    S.adapterCache.fix = S.adapterCache.fix or {}
+    local cached = S.adapterCache.fix[cacheKey]
+    if cached then return cached end
+
+    local first = queryFix(ident, 0, true, regionFilter, airportFilter)
+    if not first then return nil end
+    local matchCount = math.max(0, math.floor(tonumber(first.match_count) or 0))
+    local best = first
+    local bestDistance = navDistanceNm(first, latitude, longitude)
+    if hasPosition then
+        for index = 1, math.min(matchCount - 1, 63) do
+            local candidate = queryFix(ident, index, true, regionFilter, airportFilter)
+            local distance = navDistanceNm(candidate, latitude, longitude)
+            if candidate and distance and (not bestDistance or distance < bestDistance) then
+                best = candidate
+                bestDistance = distance
+            end
+        end
+        if not bestDistance or bestDistance > NAV_WAYPOINT_MATCH_MAX_NM then
+            return nil
+        end
+    elseif matchCount ~= 1 then
+        return nil
+    end
+
+    best.distance_nm = bestDistance
+    best._source = "zibo_api"
+    S.adapterCache.fix[cacheKey] = best
+    return best
 end
 
 function M.getAirport(icao)
@@ -1924,22 +2301,43 @@ function M.getAirport(icao)
         return nil
     end
     S.adapterCache.apt = S.adapterCache.apt or {}
+    S.stationNameRetryAt = S.stationNameRetryAt or {}
     local cached = S.adapterCache.apt[icao]
-    if cached then
+    local stationNameSupported = apiVersionAtLeast(MIN_STATION_NAME_API_VERSION)
+    if cached and (not stationNameSupported or cached.station_name_valid == true) then
         return cached
     end
+
+    local now = os.time() or 0
+    if stationNameSupported and now < (tonumber(S.stationNameRetryAt[icao]) or 0) then
+        return cached
+    end
+    if stationNameSupported then
+        S.stationNameRetryAt[icao] = now + STATION_NAME_RETRY_SECONDS
+    end
+
     local entry = apiAirportEntry(icao, queryApt(icao))
     if not entry then
-        return nil
+        return cached
     end
-    S.adapterCache.apt[icao] = entry
+    if cached then
+        cached.station_name = entry.station_name
+        cached.station_name_valid = entry.station_name_valid
+        entry = cached
+    else
+        S.adapterCache.apt[icao] = entry
+    end
+    if entry.station_name_valid == true then
+        S.stationNameRetryAt[icao] = nil
+    end
     logOnce(
         "airport-adapter-selected-" .. icao,
         "RefdataAdapter Airport selected source=zibo_api icao=" .. icao
             .. " lat=" .. tostring(entry.latitude)
             .. " lon=" .. tostring(entry.longitude)
             .. " elev_ft=" .. tostring(entry.elevation_ft)
-            .. " max_rwy_ft=" .. tostring(entry.max_rwy_ft),
+            .. " max_rwy_ft=" .. tostring(entry.max_rwy_ft)
+            .. " station_name=" .. tostring(entry.station_name_valid and entry.station_name or "n/a"),
         true
     )
     return entry
@@ -1986,6 +2384,23 @@ function M.getCIFPApproaches(icao)
     end
     local data = getApiCifpApproaches(icao)
     return data
+end
+
+function M.getCIFPLines(icao)
+    if not S.initialized then
+        return nil
+    end
+    local payload = getApiCifpPayload(icao)
+    if payload and type(payload.lines) == "table" then
+        return payload.lines, payload.source_path, "zibo_api"
+    end
+    if S.helpers and S.helpers.loadLegacyCIFPLines then
+        local lines, sourcePath = S.helpers.loadLegacyCIFPLines(icao)
+        if lines then
+            return lines, sourcePath, "legacy"
+        end
+    end
+    return nil
 end
 
 function M.compareActive(force)

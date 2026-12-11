@@ -3,6 +3,47 @@ local helpers = require("helpers")
 local refdata = require("refdata")
 local P = yal
 
+local TRANSITION_MARGIN_FT = 100
+local TRANSITION_MIN_VS_FPM = 100
+
+local function isCrossingTransition(loop, transitionAltitude, altitude, verticalSpeed, descending)
+    transitionAltitude = tonumber(transitionAltitude)
+    altitude = tonumber(altitude)
+    verticalSpeed = tonumber(verticalSpeed)
+    if not transitionAltitude or transitionAltitude <= 0 or transitionAltitude > 25000 or not altitude then
+        if descending then
+            loop.descentTransitionObservedAbove = nil
+        else
+            loop.climbTransitionObservedBelow = nil
+        end
+        return false
+    end
+
+    if descending then
+        local crossingAltitude = transitionAltitude - TRANSITION_MARGIN_FT
+        if altitude >= crossingAltitude then
+            loop.descentTransitionObservedAbove = true
+            return false
+        end
+        -- A restored procedure may first run after the aircraft is already below TL.
+        if loop.descentTransitionObservedAbove ~= true then
+            return true
+        end
+        return verticalSpeed ~= nil and verticalSpeed < -TRANSITION_MIN_VS_FPM
+    end
+
+    local crossingAltitude = transitionAltitude + TRANSITION_MARGIN_FT
+    if altitude <= crossingAltitude then
+        loop.climbTransitionObservedBelow = true
+        return false
+    end
+    -- A restored procedure may first run after the aircraft is already above TA.
+    if loop.climbTransitionObservedBelow ~= true then
+        return true
+    end
+    return verticalSpeed ~= nil and verticalSpeed > TRANSITION_MIN_VS_FPM
+end
+
 local function getTakeoffTrimAdviceTarget()
     if P.getTakeoffTrimAdviceTarget then
         return P.getTakeoffTrimAdviceTarget()
@@ -76,13 +117,12 @@ local function get_inflight_restart_context(loop)
     }
 end
 
-local function apuStarterEngaged()
-    local pos = get(P.apustarterpos)
-    return (pos == def.STARTERON) or (pos == def.STARTERPRESSED)
-end
-
 local function pressApuStarter()
-    helpers.command_once("laminar/B738/spring_toggle_switch/APU_start_pos_dn")
+    P.updateApuStartState()
+    if get(P.apustarterpos) ~= def.STARTERPRESSED then
+        helpers.command_once("laminar/B738/spring_toggle_switch/APU_start_pos_dn")
+    end
+    P.updateApuStartState()
 end
 
 local function useExternalStartAirWhenAvailable()
@@ -107,12 +147,14 @@ local function getEngineStartApuSourceStep()
     local apuState = P.apurunning()
     if apuState == def.APUOFF then
         return 'set_apu_fuel_pump_on'
-    elseif apuState == def.APUSTARTED then
-        return 'wait_apu_runup'
+    elseif apuState == def.APUSTARTED and P.apuStartRequested() then
+        return 'wait_apu_spoolup'
     elseif apuState == def.APUOFFBUS then
         return 'set_apu_gen'
-    elseif get(P.bleedairapupos) ~= def.ON then
+    elseif apuState == def.APUONBUS and get(P.bleedairapupos) ~= def.ON then
         return 'set_apu_bleed_on'
+    elseif apuState ~= def.APUONBUS then
+        return 'set_apu_fuel_pump_on'
     end
     return 'set_isol_valve_open'
 end
@@ -186,13 +228,6 @@ local function getRunwayTrueFromEndpoints()
     return nil
 end
 
-local function getDepartureRunwayLengthM()
-    if P.getDepartureRunwayLengthM then
-        return P.getDepartureRunwayLengthM()
-    end
-    return get(P.deprwylen)
-end
-
 local function getDepartureRunwayHeadingMag()
     if P.getDepartureRunwayHeadingMag then
         return P.getDepartureRunwayHeadingMag()
@@ -200,25 +235,11 @@ local function getDepartureRunwayHeadingMag()
     return get(P.deprwyheading)
 end
 
-local function getDestinationRunwayLengthM()
-    if P.getDestinationRunwayLengthM then
-        return P.getDestinationRunwayLengthM()
-    end
-    return get(P.desrwylen)
-end
-
 local function getDestinationRunwayHeadingMag()
     if P.getDestinationRunwayHeadingMag then
         return P.getDestinationRunwayHeadingMag(false)
     end
     return get(P.desrwyheading)
-end
-
-local function getDepartureAirportElevationM()
-    if P.getDepartureAirportElevationM then
-        return P.getDepartureAirportElevationM()
-    end
-    return get(P.elevation)
 end
 
 local function getDepartureAirportElevationFt()
@@ -308,6 +329,9 @@ local function normalizeSelectedApproachId(selectedAppId)
 end
 
 local function normalizeRawSelectedApproachId(selectedAppId)
+    if helpers and helpers.normalizeRawSelectedApproachId then
+        return helpers.normalizeRawSelectedApproachId(selectedAppId)
+    end
     if type(selectedAppId) ~= "string" then
         return nil
     end
@@ -862,6 +886,30 @@ local function buildApproachRefDetectedVariant(snapshot)
     }
 end
 
+local function isSetIlsCourseOnlyNonPrecision(loop)
+    local snapshot = loop and loop.approachRefAccepted and loop.approachRefSnapshot or nil
+    if not snapshot then
+        return false
+    end
+    if refdata and refdata.isApproachRefCourseOnlyNonPrecision then
+        return refdata.isApproachRefCourseOnlyNonPrecision(snapshot)
+    end
+    return snapshot.course_only_non_precision == true
+end
+
+local function setIlsCourseOnlyProcedureLabel(loop)
+    if not isSetIlsCourseOnlyNonPrecision(loop) then
+        return nil
+    end
+    local snapshot = loop.approachRefSnapshot
+    local labels = {
+        NDB = "N D B",
+        VOR = "V O R",
+        VDM = "V O R D M E"
+    }
+    return labels[tostring(snapshot.procedure_type or "")]
+end
+
 local function resetSetIlsResolutionState(loop)
     loop.navdatatableindices = nil
     loop.navdatatableindex = nil
@@ -880,6 +928,34 @@ local function resetSetIlsResolutionState(loop)
     loop.detectedApproach = nil
     loop.approachRefAccepted = nil
     loop.approachRefSnapshot = nil
+    loop.generatedFinalId, loop.generatedFinalContext = nil, nil
+    loop._scatCaptainSequence, loop._scatFoSequence = nil, nil
+end
+
+function P.getSetIlsGeneratedSnapshot(loop)
+    local context = loop and loop.generatedFinalContext
+    if not context then return nil end
+    local snapshot, _, status = refdata.getApproachRefForContext({
+        icao = get(P.desicao), runway = get(P.desrwy),
+        selectedAppId = get(P.fmsselectedapp), requireCommitted = true
+    })
+    if status ~= "accepted" or not refdata.isApproachRefGeneratedFinal(snapshot)
+        or context.selection ~= P.getApproachPreparationSelectionKey()
+        or snapshot.generated_final_id ~= loop.generatedFinalId
+        or snapshot.procedure_id ~= context.procedure or snapshot.airport ~= context.airport
+        or snapshot.runway ~= context.runway then
+        loop.approachRefSnapshot, loop.approachCourseMag = nil, nil
+        return nil
+    end
+    loop.approachRefSnapshot = snapshot
+    return snapshot
+end
+
+function P.setIlsGeneratedResolutionBranch(loop)
+    if loop.generatedFinalId and not P.getSetIlsGeneratedSnapshot(loop) then
+        return 'find_navdata'
+    end
+    return false
 end
 
 local function cacheApproachCourse(loop, entry, course, selectedSource, ziboCourse, ziboSource, legacyCourse, authoritative)
@@ -940,6 +1016,21 @@ end
 local getSetIlsNavdata
 
 local function getCachedApproachCourse(loop)
+    if loop and loop.generatedFinalId then
+        local snapshot = P.getSetIlsGeneratedSnapshot(loop)
+        local course = snapshot and snapshot.generated_mcp_course_valid
+            and snapshot.generated_mcp_course_mag_deg or nil
+        cacheApproachCourse(loop, nil, course, "zibo_generated_final", course, "APPROACH_REF", nil, true)
+        return course
+    end
+    if loop and loop.approachRefSnapshot and loop.approachRefSnapshot.procedure_type == "SCAT-I" then
+        local navdata = getSetIlsNavdata(loop)
+        local course = navdata and navdata[def.DESTCOURSE] or nil
+        if course then
+            cacheApproachCourse(loop, navdata, course, "zibo_approach_ref_api", course, "APPROACH_REF", nil, true)
+        end
+        return course
+    end
     if loop and loop.approachCourseMag then
         return loop.approachCourseMag
     end
@@ -1009,34 +1100,11 @@ local function getCachedApproachCourse(loop)
     return course
 end
 
-local function getCachedApproachCourseForHeading(runwayHeading)
-    local navType = P.approachNavType
-    if navType ~= def.NAVTYPERNAV and navType ~= def.NAVTYPELPV and navType ~= def.NAVTYPEGLS then
-        return nil
-    end
-    local course = P.approachCourseMag
-    if not course then
-        return nil
-    end
-    if runwayHeading then
-        local diff = helpers.headingdiff(course, runwayHeading)
-        if diff <= 10 then
-            return helpers.roundnumber(course)
-        end
-        return nil
-    end
-    return helpers.roundnumber(course)
-end
-
 local function getMcpHeadingTarget()
     local headingrounded = nil
     local destRunwayHeading = getDestinationRunwayHeadingMag()
     if (helpers.isvalidicao(get(P.desicao)) and helpers.isvalidrwy(get(P.desrwy)) and tonumber(destRunwayHeading)) then
         headingrounded = helpers.roundnumber(destRunwayHeading)
-    end
-    local cached = getCachedApproachCourseForHeading(headingrounded)
-    if cached then
-        headingrounded = cached
     end
     return headingrounded
 end
@@ -1046,6 +1114,24 @@ getSetIlsNavdata = function(loop)
         return nil
     end
     if loop.approachRefAccepted then
+        if loop.generatedFinalId then
+            P.getSetIlsGeneratedSnapshot(loop)
+            return nil -- A generated final is not a Landing NAV/FAS record.
+        end
+        if loop.approachRefSnapshot and loop.approachRefSnapshot.procedure_type == "SCAT-I" then
+            local snapshot, entry, status = refdata.getApproachRefForContext({
+                icao = get(P.desicao), runway = get(P.desrwy),
+                selectedAppId = get(P.fmsselectedapp), requireCommitted = true
+            })
+            local previous = loop.approachRefSnapshot
+            if status ~= "accepted" or not snapshot or snapshot.procedure_type ~= "SCAT-I"
+                or snapshot.procedure_id ~= previous.procedure_id or snapshot.airport ~= previous.airport
+                or snapshot.runway ~= previous.runway or not snapshot.scat_available then
+                loop.apiNavdata = nil
+                return nil
+            end
+            loop.approachRefSnapshot, loop.apiNavdata = snapshot, entry
+        end
         return loop.apiNavdata
     end
     if loop.apiNavdata then
@@ -1114,6 +1200,11 @@ end
 local function buildSetIlsPlan(loop)
     local navdata = getSetIlsNavdata(loop)
     local approachSnapshot = loop and loop.approachRefAccepted and loop.approachRefSnapshot or nil
+    local generatedIanCapable
+    if loop and loop.generatedFinalId then
+        generatedIanCapable = approachSnapshot ~= nil and approachSnapshot.generated_ian_capable == true
+            and P.iannotinstalled ~= nil and get(P.iannotinstalled) == def.OFF
+    end
     local selectedAppId = nil
     if P.fmsselectedapp then
         selectedAppId = get(P.fmsselectedapp)
@@ -1124,7 +1215,11 @@ local function buildSetIlsPlan(loop)
         selectedAppId = selectedAppId,
         selectedNavType = approachSnapshot and approachSnapshot.nav_type or nil,
         navType = approachSnapshot and approachSnapshot.nav_type or nil,
-        isLateralOnly = approachSnapshot and approachSnapshot.resolved_nav_kind == "LP" or nil
+        isLateralOnly = approachSnapshot and approachSnapshot.resolved_nav_kind == "LP" or nil,
+        procedureClassValid = approachSnapshot and approachSnapshot.procedure_class_valid == true or false,
+        rnpAr = approachSnapshot and approachSnapshot.rnp_ar == true or false,
+        ianEligible = approachSnapshot and approachSnapshot.ian_eligible == true or false,
+        generatedIanCapable = generatedIanCapable
     })
     local plan = {
         navdata = navdata,
@@ -1159,17 +1254,33 @@ local function buildSetIlsPlan(loop)
             return nil
         end
         local value = dmeInfo[def.DESTDMEFREQ] ~= 0 and dmeInfo[def.DESTDMEFREQ] or dmeInfo[def.DESTFREQ]
+        local navKind = dmeInfo._supportNavKind or dmeInfo[def.DESTNAVTYPE]
+        if navdata.isScatI and (not (navKind == "VOR" or navKind == "VORDME" or navKind == "VOR/DME"
+            or navKind == "DME" or navKind == "TACAN")
+            or not tonumber(value) or value < 10800 or value > 11795 or value % 5 ~= 0) then
+            plan.foNeedsDmeWarning = true
+            return nil
+        end
         return {
             type = "dme",
             value = value,
-            ident = dmeInfo[def.DESTDMEIDENT] or dmeInfo[def.DESTNAVID] or ""
+            ident = dmeInfo[def.DESTDMEIDENT] or dmeInfo[def.DESTNAVID] or "",
+            navKind = navKind,
+            useVorMode = navKind == def.NAVTYPEVOR or navKind == "VORDME" or navKind == "VOR/DME"
+                or navKind == def.NAVTYPEDME
         }
     end
 
     if guidanceProfile and guidanceProfile.approachFamily == "gls" then
         if lpvCapable and channelValue then
-            plan.captTune = { type = "mmr", value = channelValue, mode = def.MMRGLS }
-            plan.foTune = { type = "mmr", value = channelValue, mode = def.MMRGLS }
+            local tuneType = navdata.isScatI and "scat" or "mmr"
+            plan.captTune = { type = tuneType, value = channelValue, mode = def.MMRGLS }
+            if not navdata.isScatI then
+                plan.foTune = { type = tuneType, value = channelValue, mode = def.MMRGLS }
+            end
+        end
+        if navdata.isScatI then
+            plan.foTune = dmeTune()
         end
     elseif guidanceProfile and guidanceProfile.approachFamily == "lpv" then
         if lpvCapable and channelValue then
@@ -1202,7 +1313,8 @@ local function buildSetIlsPlan(loop)
         plan.primaryTuneMessage = "Frequency " .. helpers.addspaces(helpers.formatILSFrequency(localizerFreq))
     elseif navType == def.NAVTYPEGLS or navType == def.NAVTYPELPV or isLP then
         if channelValue then
-            plan.primaryTuneMessage = "Channel " .. helpers.addspaces(channelValue)
+            plan.primaryTuneMessage = "Channel " .. helpers.addspaces(navdata.isScatI
+                and string.format("%05d", channelValue) or channelValue)
         end
     elseif plan.foTune and plan.foTune.type == "dme" and plan.foTune.value then
         local identText = (plan.foTune.ident and plan.foTune.ident ~= "")
@@ -1274,6 +1386,10 @@ local function buildSetIlsSupportNavaidMessage(loop)
 
     local navdata = getSetIlsNavdata(loop)
     local approachSnapshot = loop.approachRefAccepted and loop.approachRefSnapshot or nil
+    local plan = buildSetIlsPlan(loop)
+    if plan and plan.foTune and plan.foTune.type ~= "dme" then
+        return nil
+    end
     if approachSnapshot and approachSnapshot.support_nav_valid then
         local kind = tostring(approachSnapshot.support_nav_kind or "")
         local kindLabel = "navaid"
@@ -1285,18 +1401,24 @@ local function buildSetIlsSupportNavaidMessage(loop)
             kindLabel = "D M E"
         elseif kind == "TACAN" then
             kindLabel = "TACAN"
+        elseif kind == "NDB" then
+            kindLabel = "N D B"
         end
         local message = "Supporting " .. kindLabel
             .. " for Runway " .. helpers.formatRunwayDesignator(approachSnapshot.runway or get(P.desrwy))
             .. " is " .. helpers.spellNato(approachSnapshot.support_nav_ident or "")
         local frequency = tonumber(approachSnapshot.support_nav_frequency_raw) or 0
         if frequency > 0 then
-            message = message .. " with frequency " .. helpers.addspaces(helpers.formatILSFrequency(frequency))
+            if kind == "NDB" then
+                message = message .. " with frequency "
+                    .. helpers.addspaces(tostring(math.floor(frequency + 0.5))) .. " kilohertz"
+            else
+                message = message .. " with frequency " .. helpers.addspaces(helpers.formatILSFrequency(frequency))
+            end
         end
         return message
     end
 
-    local plan = buildSetIlsPlan(loop)
     if not plan or not plan.foTune or plan.foTune.type ~= "dme" then
         if approachSnapshot then
             return nil
@@ -1380,10 +1502,21 @@ end
 
 local function shouldManageSetIlsCourseSelectors(loop)
     local plan = buildSetIlsPlan(loop)
+    if loop and loop.generatedFinalId then
+        local snapshot = P.getSetIlsGeneratedSnapshot(loop)
+        return snapshot ~= nil and snapshot.generated_mcp_course_valid
+            and P.shouldPrepareRnavIan(loop, plan)
+    end
     local approachSnapshot = loop and loop.approachRefAccepted and loop.approachRefSnapshot or nil
     if approachSnapshot then
+        if approachSnapshot.procedure_type == "SCAT-I" then
+            return plan.navdata ~= nil and get(P.mmrinstalled) == def.ON
+        end
         if not approachSnapshot.course_valid then
             return false
+        end
+        if isSetIlsCourseOnlyNonPrecision(loop) then
+            return true
         end
         local approachNavType = approachSnapshot.nav_type
         if isLocalizerNavType(approachNavType)
@@ -1394,7 +1527,7 @@ local function shouldManageSetIlsCourseSelectors(loop)
         local approachGuidance = plan and plan.guidanceProfile
         return approachNavType == def.NAVTYPERNAV
             and approachGuidance
-            and approachGuidance.expectedLateralMode == "FAC"
+            and (approachGuidance.expectedLateralMode == "FAC" or P.shouldPrepareRnavIan(loop, plan))
     end
     local navdata = plan and plan.navdata or getSetIlsNavdata(loop)
     if not navdata then
@@ -1414,9 +1547,21 @@ local function shouldManageSetIlsCourseSelectors(loop)
 end
 
 local function shouldContinueSetIlsCourseOnly(loop)
+    if loop and loop.generatedFinalId then
+        return P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop))
+    end
     local snapshot = loop and loop.approachRefAccepted and loop.approachRefSnapshot or nil
     return snapshot ~= nil and snapshot.selected and not snapshot.nav_valid
         and shouldManageSetIlsCourseSelectors(loop)
+end
+
+local function isSetIlsNormalCourseOnlyRnav(loop)
+    local snapshot = loop and loop.approachRefAccepted and loop.approachRefSnapshot or nil
+    return snapshot ~= nil
+        and snapshot.selected
+        and not snapshot.nav_valid
+        and snapshot.course_valid
+        and snapshot.nav_type == def.NAVTYPERNAV
 end
 
 local function checkSetIlsCaptainTune(tune)
@@ -1429,7 +1574,7 @@ local function checkSetIlsCaptainTune(tune)
         end
         return get(P.nav1freq) == tune.value
     end
-    if tune.type == "mmr" then
+    if tune.type == "mmr" or tune.type == "scat" then
         return (get(P.mmrcptactvalue) == tune.value) and (get(P.mmrcptactmode) == tune.mode)
     end
     return true
@@ -1438,6 +1583,9 @@ end
 local function applySetIlsCaptainTune(tune)
     if not tune then
         return
+    end
+    if tune.type == "scat" then
+        return helpers.tuneScatMmr(def.MMRCAPTAIN, tune.value)
     end
     if tune.type == "localizer" then
         if get(P.mmrinstalled) == def.ON then
@@ -1463,7 +1611,8 @@ local function captainTuneAdviceText(tune)
     if tune.type == "localizer" then
         return "Set Captain Frequency " .. helpers.addspaces(helpers.formatILSFrequency(tune.value))
     end
-    return "Set Captain Channel " .. helpers.addspaces(tune.value)
+    return "Set Captain Channel " .. helpers.addspaces(tune.type == "scat"
+        and string.format("%05d", tune.value) or tune.value)
 end
 
 local function captainTuneConfirmText(tune)
@@ -1473,7 +1622,8 @@ local function captainTuneConfirmText(tune)
     if tune.type == "localizer" then
         return "Captain Frequency checked and " .. helpers.addspaces(helpers.formatILSFrequency(tune.value))
     end
-    return "Captain Channel checked and " .. helpers.addspaces(tune.value)
+    return "Captain Channel checked and " .. helpers.addspaces(tune.type == "scat"
+        and string.format("%05d", tune.value) or tune.value)
 end
 
 local function checkSetIlsFoTune(tune)
@@ -1488,8 +1638,10 @@ local function checkSetIlsFoTune(tune)
     end
     if tune.type == "dme" then
         return get(P.nav2freq) == tune.value
+            and (not tune.useVorMode or get(P.mmrinstalled) ~= def.ON
+                or (get(P.mmrfoactmode) == def.MMRVOR and get(P.mmrfoactvalue) == tune.value))
     end
-    if tune.type == "mmr" and get(P.mmrinstalled) == def.ON then
+    if (tune.type == "mmr" or tune.type == "scat") and get(P.mmrinstalled) == def.ON then
         return (get(P.mmrfoactvalue) == tune.value) and (get(P.mmrfoactmode) == tune.mode)
     end
     return true
@@ -1498,6 +1650,9 @@ end
 local function applySetIlsFoTune(tune)
     if not tune then
         return
+    end
+    if tune.type == "scat" then
+        return helpers.tuneScatMmr(def.MMRFO, tune.value)
     end
     if tune.type == "localizer" then
         if get(P.mmrinstalled) == def.ON then
@@ -1510,8 +1665,16 @@ local function applySetIlsFoTune(tune)
         return
     end
     if tune.type == "dme" then
-        set(P.nav2stdbyfreq, get(P.nav2freq))
-        set(P.nav2freq, tune.value)
+        if tune.useVorMode and get(P.mmrinstalled) == def.ON
+            and (get(P.mmrfoactmode) ~= def.MMRVOR or get(P.mmrfoactvalue) ~= tune.value) then
+            helpers.mmrCopyActToStby(def.MMRFO)
+            set(P.mmrfoactmode, def.MMRVOR)
+            set(P.mmrfoactvalue, tune.value)
+        end
+        if get(P.nav2freq) ~= tune.value then
+            set(P.nav2stdbyfreq, get(P.nav2freq))
+            set(P.nav2freq, tune.value)
+        end
         return
     end
     if tune.type == "mmr" and get(P.mmrinstalled) == def.ON then
@@ -1530,9 +1693,14 @@ local function foTuneAdviceText(tune)
     end
     if tune.type == "dme" then
         local identText = (tune.ident and tune.ident ~= "") and (" (" .. helpers.spellNato(tune.ident) .. ")") or ""
-        return "Set Copilot D M E Frequency " .. helpers.addspaces(helpers.formatILSFrequency(tune.value)) .. identText
+        local receiverText = "Set Copilot "
+        if tune.useVorMode and get(P.mmrinstalled) == def.ON and get(P.mmrfoactmode) ~= def.MMRVOR then
+            receiverText = receiverText .. "M M R to V O R mode and "
+        end
+        return receiverText .. "D M E Frequency " .. helpers.addspaces(helpers.formatILSFrequency(tune.value)) .. identText
     end
-    return "Set Copilot Channel " .. helpers.addspaces(tune.value)
+    return "Set Copilot Channel " .. helpers.addspaces(tune.type == "scat"
+        and string.format("%05d", tune.value) or tune.value)
 end
 
 local function foTuneConfirmText(tune)
@@ -1546,7 +1714,8 @@ local function foTuneConfirmText(tune)
         local identText = (tune.ident and tune.ident ~= "") and (" (" .. helpers.spellNato(tune.ident) .. ")") or ""
         return "Copilot D M E Frequency checked and " .. helpers.addspaces(helpers.formatILSFrequency(tune.value)) .. identText
     end
-    return "Copilot Channel checked and " .. helpers.addspaces(tune.value)
+    return "Copilot Channel checked and " .. helpers.addspaces(tune.type == "scat"
+        and string.format("%05d", tune.value) or tune.value)
 end
 
 local function getMissedApproachAlt(loop)
@@ -1570,36 +1739,24 @@ local function getMissedApproachAlt(loop)
     return alt
 end
 
-local function getTakeoffFlapsTarget(autoMode)
-    local target = get(P.toflaps)
-    if target and target > 0 then
-        return target
-    end
-    if not autoMode then
-        return nil
-    end
-    local computed = helpers.determineTakeoffFlapsSetting(
-        get(P.totalweightkgs),
-        getDepartureRunwayLengthM(),
-        getDepartureRunwayHeadingMag(),
-        getDepartureAirportElevationM(),
-        P.depmetar,
-        get(P.toflapsset) or target
-    )
-    local candidate = computed
-    if not candidate or candidate <= 0 then
-        candidate = get(P.toflapsset)
-    end
-    if not candidate or candidate <= 0 then
-        candidate = 5
-    end
-    return candidate
-end
-
 local function isQrhOff()
     local lineL = tostring(helpers.get("laminar/B738/fmc1/Line06_L") or "")
     local normalized = lineL:gsub("[<>]", ""):upper():gsub("%s+", " ")
     return normalized:find("QRH OFF", 1, true) ~= nil
+end
+
+local function isTakeoffDataComplete()
+    return (tonumber(get(P.toflaps)) or 0) > 0
+        and helpers.formatcgvalue(get(P.fmccg)) ~= nil
+        and (tonumber(get(P.v1setspeed)) or 0) > 0
+        and (tonumber(get(P.vrsetspeed)) or 0) > 0
+        and (tonumber(get(P.v2setspeed)) or 0) > 0
+end
+
+local function departureMcpAltitudeTarget()
+    local target = P.configvalues[def.CONFIGLOWEAIRSPACEALT]
+    local cruise = get(P.fmccruisealt) or 0
+    return cruise > 0 and math.min(target, cruise) or target
 end
 
 local function isFmcAutomationOn()
@@ -1619,7 +1776,28 @@ local function getCalcSpeedString(value)
     return helpers.padNumberWithZerosStrict(math.floor(num + 0.5), 3)
 end
 
+function P.getApproachMcpSpeedTarget()
+    local vref = tonumber(get(P.approachspeed)) or 0
+    if vref <= 0 then
+        vref = tonumber(get(P.vref)) or 0
+    end
+    if vref <= 0 then
+        return nil
+    end
+
+    local vrefKts = helpers.roundnumber(vref, 0)
+    local windCorrKts = helpers.roundnumber(tonumber(get(P.vrefapproachwindcorr)) or 0, 0)
+    windCorrKts = math.max(5, math.min(20, windCorrKts))
+    return vrefKts + windCorrKts
+end
+
 local M = {}
+M.isClimbingThroughTransition = function(loop, transitionAltitude, altitude, verticalSpeed)
+    return isCrossingTransition(loop, transitionAltitude, altitude, verticalSpeed, false)
+end
+M.isDescendingThroughTransition = function(loop, transitionLevel, altitude, verticalSpeed)
+    return isCrossingTransition(loop, transitionLevel, altitude, verticalSpeed, true)
+end
 function M.fillProcedureTable()
     local P = yal 
     P.proceduretable = {
@@ -1729,19 +1907,26 @@ function M.fillProcedureTable()
                     nextStep = 'start_apu'
                 },
                 ['start_apu'] = {
-                    check = function() return apuStarterEngaged() end,
+                    check = function() return P.apuStartRequested() end,
                     action = function() pressApuStarter() end,
                     advice = "Start A P U",
-                    confirm = "A P U checked and Started",
                     nextStep = 'start_apu_2'
                 },                
                 ['start_apu_2'] = {
+                    check = function() return P.apuStartRequested() end,
                     action = function() pressApuStarter() end,
+                    advice = "Start A P U",
+                    nextStep = 'wait_apu_spoolup'
+                },
+                ['wait_apu_spoolup'] = {
+                    skipIf = function() return P.apurunning() >= def.APUOFFBUS end,
+                    check = function() local _, runningUp = P.apurunning(); return runningUp end,
+                    confirm = function() return P.takeApuRunupConfirmation() end,
                     nextStep = 'wait_apu_runup'
                 },          
                 ['wait_apu_runup'] = {
                     check = function() return P.apurunning() >= def.APUOFFBUS end,
-                    confirm = "A P U Running Up",
+                    confirm = "A P U Available",
                     nextStep = 'set_apu_gen'
                 },
                 ['set_apu_gen'] = {
@@ -1897,11 +2082,13 @@ function M.fillProcedureTable()
                     branch = function(loop) 
                         if (get(P.battery) == def.OFF) and (get(P.mainbus) == def.OFF) then
                             loop.procedurenotpossible = true
-                            P.commandtableentry(def.TEXT, P.proceduretable[def.COCKPITINITPROCEDURE].name .. " Procedure aborted, Cockpit is Cold and Dark")
+                            P.commandtableentry(def.TEXT, P.proceduretable[def.COCKPITINITPROCEDURE].name .. " Procedure aborted, Cockpit is Cold and Dark",
+                                P.procedureSpeechKey(def.COCKPITINITPROCEDURE, "check_prerequisites", "cold_dark"), 2, nil, true)
                             return nil 
                         elseif (get(P.parkingbrakepos) == def.OFF) then
                             loop.procedurenotpossible = true
-                            P.commandtableentry(def.TEXT, P.proceduretable[def.COCKPITINITPROCEDURE].name .. " Procedure not possible, Parking brake must be set")
+                            P.commandtableentry(def.TEXT, P.proceduretable[def.COCKPITINITPROCEDURE].name .. " Procedure not possible, Parking brake must be set",
+                                P.procedureSpeechKey(def.COCKPITINITPROCEDURE, "check_prerequisites", "parking_brake"), 2, nil, true)
                             return nil 
                         end
                         if (get(P.sunpitchdegrees) < 0) then
@@ -2068,7 +2255,9 @@ function M.fillProcedureTable()
                         local now = os.time() or 0
                         local lastPromptAt = loop and (tonumber(loop.activateFmcPlanPromptAt) or 0) or 0
                         if (lastPromptAt == 0) or ((now - lastPromptAt) >= 30) then
-                            P.commandtableentry(def.TEXT, "Activate Flight Plan in F M C")
+                            P.queueProcedureInstruction(loop, "instruction", "Activate Flight Plan in F M C", function()
+                                return not helpers.isFMSPlanLoaded(get(P.depicao), get(P.desicao), get(P.fmslegs))
+                            end)
                             helpers.logInfoTS(
                                 "Cockpit Init waiting for active FMC plan: dep=" .. tostring(depIcao) ..
                                 " dest=" .. tostring(destIcao) ..
@@ -2088,7 +2277,12 @@ function M.fillProcedureTable()
                         if helpers.isvalidicao(depIcao) and helpers.isvalidicao(nearestIcao) then
                             if depIcao ~= nearestIcao then
                                 if not (loop and loop.nearestAirportWarned) then
-                                    P.commandtableentry(def.TEXT, "Nearest airport " .. helpers.spellNato(nearestIcao) .. " differs from departure " .. helpers.spellNato(depIcao))
+                                    P.queueProcedureInstruction(loop, "airport_mismatch",
+                                        "Nearest airport " .. helpers.spellNato(nearestIcao) .. " differs from departure " .. helpers.spellNato(depIcao), function()
+                                            return string.upper(helpers.forceCleanString(get(P.depicao) or "")) == depIcao
+                                                and string.upper((helpers.forceCleanString(get(P.nearesticao) or "")):sub(1, 4)) == nearestIcao
+                                                and depIcao ~= nearestIcao
+                                        end, true)
                                     if loop then loop.nearestAirportWarned = true end
                                 end
                             end
@@ -2280,7 +2474,7 @@ function M.fillProcedureTable()
                     nextStep = 'check_fmc_route_continuity'
                 },
                 ['check_fmc_route_continuity'] = {
-                    check = function()
+                    check = function(loop)
                         local discoOptions = buildFMSDiscontinuityOptions({ maxAheadNm = 100 })
                         local depIcao = get(P.depicao)
                         local aircraftLat = get(P.aircraftlatpos)
@@ -2330,7 +2524,11 @@ function M.fillProcedureTable()
                         else
                             message = "Discontinuity in flight plan"
                         end
-                        P.commandtableentry(def.TEXT, message)
+                        local route = P.conditionalRouteContext()
+                        P.queueProcedureInstruction(loop, "route_issue", message, function()
+                            return P.conditionalRouteContext() == route and P.probeProcedureStep(loop,
+                                P.proceduretable[loop.lock].steps[loop.currentStepName], P.proceduretable[loop.lock])
+                        end)
                         return false
                     end,
                     advice = "Resolve F M C Discontinuity before continuing",
@@ -2371,6 +2569,19 @@ function M.fillProcedureTable()
                         local loopInfo = P.loopStateTables[loopIndex]
                         return P.proceduretable[procId].set == true and loopInfo and loopInfo.lock == def.NOPROCEDURE
                     end,
+                    nextStep = 'ensure_departure_nav'
+                },
+                ['ensure_departure_nav'] = {
+                    skipIf = function()
+                        return P.configvalues[def.CONFIGDEPARTURENAVSETUP] ~= def.ON
+                    end,
+                    check = function(loop)
+                        return P.checkDepartureNavParentStep(loop, def.COCKPITINITPROCEDURE)
+                    end,
+                    action = function(loop)
+                        P.runDepartureNavParentStep(loop, def.COCKPITINITPROCEDURE)
+                    end,
+                    runActionInAdviceMode = true,
                     nextStep = 'view_pedestal'
                 },
                 ['view_pedestal'] = { 
@@ -2378,7 +2589,10 @@ function M.fillProcedureTable()
                     nextStep = 'set_transponder_code'
                 },
                 ['set_transponder_code'] = { 
-                    skipIf = function() return P.configvalues[def.CONFIGTRANSPONDER] == def.OFF end,
+                    skipIf = function()
+                        return P.ziboPortOwnsConfig(def.CONFIGTRANSPONDER)
+                            or P.configvalues[def.CONFIGTRANSPONDER] == def.OFF
+                    end,
                     check = function() return get(P.transpondercode) == P.configvalues[def.CONFIGTRANSPONDER] end,
                     action = function() set(P.transpondercode, P.configvalues[def.CONFIGTRANSPONDER]) end,
                     advice = function() return "Set Transponder Code " .. helpers.addspaces(P.configvalues[def.CONFIGTRANSPONDER]) end,
@@ -2458,41 +2672,30 @@ function M.fillProcedureTable()
                 },
                 ['set_mcp_altitude'] = { 
                     check = function()
-                        local target = P.configvalues[def.CONFIGLOWEAIRSPACEALT]
-                        local fmcAlt = get(P.fmccruisealt) or 0
-                        if fmcAlt > 0 then
-                            target = math.min(target, fmcAlt)
-                        end
-                        return get(P.mcpaltitude) == target
+                        return get(P.mcpaltitude) == departureMcpAltitudeTarget()
                     end,
                     action = function()
-                        local target = P.configvalues[def.CONFIGLOWEAIRSPACEALT]
-                        local fmcAlt = get(P.fmccruisealt) or 0
-                        if fmcAlt > 0 then
-                            target = math.min(target, fmcAlt)
-                        end
-                        set(P.mcpaltitude, target)
+                        set(P.mcpaltitude, departureMcpAltitudeTarget())
                     end,
                     advice = function()
-                        local target = P.configvalues[def.CONFIGLOWEAIRSPACEALT]
-                        local fmcAlt = get(P.fmccruisealt) or 0
-                        if fmcAlt > 0 then
-                            target = math.min(target, fmcAlt)
-                        end
-                        return "Set M C P ALtitude " .. tostring(target)
+                        return "Set M C P ALtitude " .. tostring(departureMcpAltitudeTarget())
                     end,
                     confirm = function()
-                        local target = P.configvalues[def.CONFIGLOWEAIRSPACEALT]
-                        local fmcAlt = get(P.fmccruisealt) or 0
-                        if fmcAlt > 0 then
-                            target = math.min(target, fmcAlt)
-                        end
+                        local target = departureMcpAltitudeTarget()
                         if get(P.mcpaltitude) ~= target then return false end
                         return "M C P ALtitude checked and " .. tostring(target)
+                    end,
+                    branch = function()
+                        if get(P.mcpaltitude) ~= departureMcpAltitudeTarget() then return false end
+                        set(P.departureMcpAltitudeReviewedDr, 1)
+                        return 'set_bank_angle'
                     end,
                     nextStep = 'set_bank_angle'
                 },
                 ['set_bank_angle'] = { 
+                    skipIf = function()
+                        return P.ziboPortOwnsConfig(def.CONFIGBANKANGLEMAX)
+                    end,
                     check = function() return get(P.bankanglepos) == P.configvalues[def.CONFIGBANKANGLEMAX] end,
                     action = function() P.setbankanglepos(P.configvalues[def.CONFIGBANKANGLEMAX]) end,
                     advice = function() return "Set Bank Angle " .. helpers.getbankanglestring(P.configvalues[def.CONFIGBANKANGLEMAX]) end,
@@ -2662,18 +2865,22 @@ function M.fillProcedureTable()
                         end
                         local state = P.getTaxiPushbackDecisionState and P.getTaxiPushbackDecisionState(120, 70) or nil
                         if state == "not_required" then
-                            if not P._bpbNoPushbackAnnounced then
+                            if not P.speechProbeActive and not P._bpbNoPushbackAnnounced then
                                 P.commandtableentry(def.TEXT, "No Pushback Required")
                                 P._bpbNoPushbackAnnounced = true
                             end
                             return true
                         end
-                        if state ~= "required" then
+                        if not P.speechProbeActive and state ~= "required" then
                             -- No reliable routing info: always open planner.
                             P._bpbNoPushbackAnnounced = nil
                         end
-                        P._bpbNoPushbackAnnounced = nil
-                        return P.BPBPlanComplete and (get(P.BPBPlanComplete) == 1)
+                        if not P.speechProbeActive then P._bpbNoPushbackAnnounced = nil end
+                        local planComplete = P.BPBPlanComplete and (get(P.BPBPlanComplete) == 1)
+                        if planComplete and not P.speechProbeActive then
+                            helpers.logInfoTS("Pushback: plan step skipped because BetterPushback already has a plan")
+                        end
+                        return planComplete
                     end,
                     action = function(loop)
                         if not loop.bpbPlannerAttempted then
@@ -2698,6 +2905,7 @@ function M.fillProcedureTable()
                         if hint and hint ~= "" then
                             return "Plan Pushback (" .. hint .. ")"
                         end
+                        if not P.speechProbeActive then helpers.logInfoTS("Pushback: no direction hint from current DEP taxi geometry") end
                         return "Plan Pushback"
                     end,
                     confirm = "Plan Pushback",
@@ -2821,19 +3029,26 @@ function M.fillProcedureTable()
                     nextStep = 'start_apu'
                 },
                 ['start_apu'] = {
-                    check = function() return apuStarterEngaged() end,
+                    check = function() return P.apuStartRequested() end,
                     action = function() pressApuStarter() end,
                     advice = "Start A P U",
-                    confirm = "A P U checked and Started",
                     nextStep = 'start_apu_2'
                 },                
                 ['start_apu_2'] = {
+                    check = function() return P.apuStartRequested() end,
                     action = function() pressApuStarter() end,
+                    advice = "Start A P U",
+                    nextStep = 'wait_apu_spoolup'
+                },
+                ['wait_apu_spoolup'] = {
+                    skipIf = function() return P.apurunning() >= def.APUOFFBUS end,
+                    check = function() local _, runningUp = P.apurunning(); return runningUp end,
+                    confirm = function() return P.takeApuRunupConfirmation() end,
                     nextStep = 'wait_apu_runup'
                 },
                 ['wait_apu_runup'] = {
                     check = function() return P.apurunning() >= def.APUOFFBUS end,
-                    confirm = "A P U Running Up",
+                    confirm = "A P U Available",
                     nextStep = 'set_apu_gen'
                 },
                 ['set_apu_gen'] = {
@@ -2979,19 +3194,26 @@ function M.fillProcedureTable()
                     nextStep = 'start_apu'
                 },
                 ['start_apu'] = {
-                    check = function() return apuStarterEngaged() end,
+                    check = function() return P.apuStartRequested() end,
                     action = function() pressApuStarter() end,
                     advice = "Start A P U",
-                    confirm = "A P U checked and Started",
                     nextStep = 'start_apu_2'
                 },
                 ['start_apu_2'] = {
+                    check = function() return P.apuStartRequested() end,
                     action = function() pressApuStarter() end,
+                    advice = "Start A P U",
+                    nextStep = 'wait_apu_spoolup'
+                },
+                ['wait_apu_spoolup'] = {
+                    skipIf = function() return P.apurunning() >= def.APUOFFBUS end,
+                    check = function() local _, runningUp = P.apurunning(); return runningUp end,
+                    confirm = function() return P.takeApuRunupConfirmation() end,
                     nextStep = 'wait_apu_runup'
                 },
                 ['wait_apu_runup'] = {
                     check = function() return P.apurunning() >= def.APUOFFBUS end,
-                    confirm = "A P U Running Up",
+                    confirm = "A P U Available",
                     nextStep = 'set_apu_gen'
                 },
                 ['set_apu_gen'] = {
@@ -3304,8 +3526,28 @@ function M.fillProcedureTable()
                 { check = function() return P.enginesrunning(def.BOTH) end, 
                   failMsg = "Procedure aborted, Engines not running" }
             },
+            transitionConditions = {
+                { condition = function() return get(P.airgroundsensor) == def.OFF end },
+                { condition = function()
+                    return get(P.groundspeed) > 45
+                        and P.aircraftonrwy(def.DEPARTURE, 40, 20)
+                end }
+            },
             startStep = 'view_main_panel',
             steps = {
+                ['ensure_departure_nav'] = {
+                    skipIf = function()
+                        return P.configvalues[def.CONFIGDEPARTURENAVSETUP] ~= def.ON
+                    end,
+                    check = function(loop)
+                        return P.checkDepartureNavParentStep(loop, def.BEFORETAXIPROCEDURE)
+                    end,
+                    action = function(loop)
+                        P.runDepartureNavParentStep(loop, def.BEFORETAXIPROCEDURE)
+                    end,
+                    runActionInAdviceMode = true,
+                    nextStep = 'view_throttle'
+                },
                 ['view_main_panel'] = {
                     view = function() return P.configvalues[def.CONFIGVIEWMAINPANEL] end,
                     normalize = true,
@@ -3511,11 +3753,77 @@ function M.fillProcedureTable()
                             return true
                         end
                         loop.vnavAutoCycle = nil
-                        return (procData.steps and procData.steps['arm_vnav'] and procData.steps['arm_vnav'].nextStep) or 'view_throttle'
+                        return (procData.steps and procData.steps['arm_vnav'] and procData.steps['arm_vnav'].nextStep) or 'ensure_takeoff_data'
                     end,
                     advice = "Arm V NAV",
                     confirm = "V NAV checked Armed",
-                    nextStep = 'view_throttle'
+                    nextStep = 'ensure_takeoff_data'
+                },
+                ['ensure_takeoff_data'] = {
+                    check = function(loop)
+                        if loop.takeoffDataChildPending then
+                            local procId = def.SETTOFLAPSPROCEDURE
+                            local child = P.proceduretable[procId]
+                            local childLoop = child and P.loopStateTables[child.loop] or nil
+                            return child and child.set == true
+                                and childLoop and childLoop.lock == def.NOPROCEDURE
+                        end
+                        return isTakeoffDataComplete()
+                    end,
+                    branch = function(loop)
+                        local childDone = false
+                        if loop.takeoffDataChildPending then
+                            local procId = def.SETTOFLAPSPROCEDURE
+                            local child = P.proceduretable[procId]
+                            local childLoop = child and P.loopStateTables[child.loop] or nil
+                            childDone = child and child.set == true
+                                and childLoop and childLoop.lock == def.NOPROCEDURE
+                        end
+                        if childDone or isTakeoffDataComplete() then
+                            loop.takeoffDataChildPending = nil
+                            return 'recheck_mcp_altitude'
+                        end
+                        return false
+                    end,
+                    action = function(loop, procData)
+                        if loop.takeoffDataChildPending then
+                            return
+                        end
+
+                        local procId = def.SETTOFLAPSPROCEDURE
+                        local child = P.proceduretable[procId]
+                        local childLoop = child and P.loopStateTables[child.loop] or nil
+                        if not childLoop then
+                            return
+                        end
+                        if childLoop.lock == procId then
+                            loop.takeoffDataChildPending = true
+                            return
+                        end
+                        if childLoop.lock ~= def.NOPROCEDURE then
+                            return
+                        end
+                        if P.triggerChildProcedure((procData and procData.loop) or 1, def.BEFORETAXIPROCEDURE, procId) then
+                            loop.takeoffDataChildPending = true
+                        end
+                    end,
+                    runActionInAdviceMode = true
+                },
+                ['recheck_mcp_altitude'] = {
+                    action = function()
+                        if get(P.departureMcpAltitudeReviewedDr) == 1 then return end
+                        local current = tonumber(get(P.mcpaltitude))
+                        local cruise = tonumber(get(P.fmccruisealt)) or 0
+                        local atCruise = cruise > 0 and current == cruise
+                        if current ~= P.configvalues[def.CONFIGLOWEAIRSPACEALT] and not atCruise then
+                            local message = "Verify initial climb altitude"
+                            if current then message = message .. ". M C P set to " .. string.format("%.0f feet", current) end
+                            P.commandtableentry(def.TEXT, message,
+                                P.procedureSpeechKey(def.BEFORETAXIPROCEDURE, "recheck_mcp_altitude", "step"), 2)
+                        end
+                        set(P.departureMcpAltitudeReviewedDr, 1)
+                    end,
+                    nextStep = 'ensure_departure_nav'
                 },
                 ['view_throttle'] = {
                     view = function() return P.configvalues[def.CONFIGVIEWTHROTTLE] end,
@@ -3523,8 +3831,7 @@ function M.fillProcedureTable()
                 },
                 ['set_flaps_takeoff'] = {
                     check = function()
-                        local autoMode = P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON
-                        local target = getTakeoffFlapsTarget(autoMode)
+                        local target = get(P.toflaps)
                         local current = helpers.convflaplevertoflappos(get(P.flapleverpos))
                         if target and target > 0 then
                             return current == target
@@ -3533,9 +3840,7 @@ function M.fillProcedureTable()
                         end
                     end,
                     action = function()
-                        local autoMode = P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON
-                        if not autoMode then return end
-                        local target = getTakeoffFlapsTarget(true)
+                        local target = get(P.toflaps)
                         if target and target > 0 then
                             helpers.command_once("laminar/B738/push_button/flaps_" .. target)
                         end
@@ -3549,8 +3854,7 @@ function M.fillProcedureTable()
                         end
                     end,
                     confirm = function()
-                        local autoMode = P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON
-                        local target = getTakeoffFlapsTarget(autoMode)
+                        local target = get(P.toflaps)
                         local current = helpers.convflaplevertoflappos(get(P.flapleverpos))
                         if target and target > 0 then
                             if current == target then
@@ -3613,7 +3917,10 @@ function M.fillProcedureTable()
             },
             transitionConditions = {
                 { condition = function() return get(P.airgroundsensor) == def.OFF end },
-                { condition = function() return get(P.groundspeed) > 45 end } 
+                { condition = function()
+                    return get(P.groundspeed) > 45
+                        and P.aircraftonrwy(def.DEPARTURE, 40, 20)
+                end }
             },
             startStep = 'view_pedestal',
             label_to_index = {},
@@ -3629,7 +3936,7 @@ function M.fillProcedureTable()
                     check = function(loop)
                         local pos = get(P.transponderpos)
                         local ok = (pos == def.TARA)
-                        if helpers and helpers.logInfoTS then
+                        if not (loop and loop.speechProbe) and helpers and helpers.logInfoTS then
                             helpers.logInfoTS(string.format(
                                 "BeforeTakeoff TARA check: pos=%s expected=%s ok=%s steprepeat=%s q=%d",
                                 tostring(pos),
@@ -3643,7 +3950,7 @@ function M.fillProcedureTable()
                     end,
                     action = function(loop)
                         local pos = get(P.transponderpos)
-                        if helpers and helpers.logInfoTS then
+                        if not P.speechProbeActive and helpers and helpers.logInfoTS then
                             helpers.logInfoTS(string.format(
                                 "BeforeTakeoff TARA action: pos_before=%s steprepeat=%s",
                                 tostring(pos),
@@ -3654,7 +3961,7 @@ function M.fillProcedureTable()
                     end,
                     advice = function(loop)
                         local pos = get(P.transponderpos)
-                        if helpers and helpers.logInfoTS then
+                        if not P.speechProbeActive and helpers and helpers.logInfoTS then
                             helpers.logInfoTS(string.format(
                                 "BeforeTakeoff TARA advice queued: pos=%s expected=%s steprepeat=%s q=%d",
                                 tostring(pos),
@@ -3763,31 +4070,45 @@ function M.fillProcedureTable()
                 ['check_mcp_speed'] = {
                     skipIf = function() return (tonumber(get(P.v2speed)) or 0) <= 0 end,
                     check = function()
-                        local target = tonumber(get(P.v2speed)) or 0
+                        if P.isDepartureMcpSpeedSelectionPending() then
+                            return false
+                        end
+                        local target = P.getDepartureMcpSpeedTarget()
                         if target <= 0 then
                             return true
                         end
-                        return get(P.mcpspeed) == target
+                        local current = helpers.roundnumber(tonumber(get(P.mcpspeed)) or 0, 0)
+                        return current == target
+                    end,
+                    branch = function()
+                        if P.isDepartureMcpSpeedSelectionPending() then
+                            return true
+                        end
+                        return false
                     end,
                     action = function()
-                        if P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON then
-                            local target = tonumber(get(P.v2speed)) or 0
+                        if P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON
+                            and not P.isDepartureMcpSpeedSelectionPending() then
+                            local target = P.getDepartureMcpSpeedTarget()
                             if target > 0 then
-                                set(P.mcpspeed, target)
+                                P.setDepartureMcpSpeed(target)
                             end
                         end
                     end,
                     advice = function()
-                        local target = tonumber(get(P.v2speed)) or 0
+                        if P.isDepartureMcpSpeedSelectionPending() then
+                            return nil
+                        end
+                        local target = P.getDepartureMcpSpeedTarget()
                         return "Set M C P Speed " .. helpers.addspaces(target)
                     end,
                     confirm = function()
-                        return "M C P Speed checked " .. helpers.addspaces(get(P.mcpspeed))
+                        local current = helpers.roundnumber(tonumber(get(P.mcpspeed)) or 0, 0)
+                        return "M C P Speed checked " .. helpers.addspaces(current)
                     end,
                     nextStep = 'check_mcp_heading'
                 },
                 ['check_mcp_heading'] = {
-                    skipIf = function() return P.configvalues[def.CONFIGVOICEADVICEONLY] == def.OFF end,
                     check = function() 
                         local headingrounded = nil
                         local depRunwayHeading = getDepartureRunwayHeadingMag()
@@ -3798,6 +4119,16 @@ function M.fillProcedureTable()
                             return get(P.mcpheading) == headingrounded
                         end
                         return true
+                    end,
+                    action = function()
+                        if P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON then
+                            local depRunwayHeading = getDepartureRunwayHeadingMag()
+                            if helpers.isvalidicao(get(P.depicao))
+                                and helpers.isvalidrwy(get(P.deprwy))
+                                and tonumber(depRunwayHeading) then
+                                set(P.mcpheading, helpers.roundnumber(depRunwayHeading))
+                            end
+                        end
                     end,
                     advice = function() 
                         local headingrounded = nil
@@ -3942,6 +4273,14 @@ function M.fillProcedureTable()
                     action = function() 
                         set(P.gearhandlepos, def.GEARUP) 
                     end,
+                    nextStep = 'wait_gear_stowed'
+                },
+                ['wait_gear_stowed'] = {
+                    check = function()
+                        return P.isGearFullyRetracted()
+                    end,
+                    advice = nil,
+                    action = nil,
                     confirm = "Gear checked Up",
                     nextStep = 'set_gear_lever_off'
                 },
@@ -3950,19 +4289,13 @@ function M.fillProcedureTable()
                         return get(P.gearhandlepos) == def.GEAROFF
                     end,
                     advice = function()
-                        local gear_is_stowed = (get(P.lgeardeployed) == 0) and
-                                               (get(P.ngeardeployed) == 0) and
-                                               (get(P.rgeardeployed) == 0)
-                        if (get(P.gearhandlepos) == def.GEARUP) and gear_is_stowed then
+                        if (get(P.gearhandlepos) == def.GEARUP) and P.isGearFullyRetracted() then
                             return "Set Gear Lever Off"
                         end
                         return false
                     end,
                     action = function()
-                        local gear_is_stowed = (get(P.lgeardeployed) == 0) and
-                                               (get(P.ngeardeployed) == 0) and
-                                               (get(P.rgeardeployed) == 0)
-                        if (get(P.gearhandlepos) == def.GEARUP) and gear_is_stowed then
+                        if (get(P.gearhandlepos) == def.GEARUP) and P.isGearFullyRetracted() then
                             set(P.gearhandlepos, def.GEAROFF)
                         end
                     end,
@@ -4117,28 +4450,62 @@ function M.fillProcedureTable()
                     nextStep = 'wait_for_transition'
                 },
                 ['wait_for_transition'] = {
-                    check = function(loop) 
+                    check = function(loop)
                         local trans_alt = get(P.fmctransalt)
                         if (trans_alt == nil) or (trans_alt <= 0) then
-                            loop.altAbove10kTransitionAnnounced = false
+                            loop.climbTransitionAccepted = nil
+                            loop.climbTransitionAnnouncementQueued = nil
+                            loop.climbTransitionObservedBelow = nil
                             return false
                         end
 
-                        local above = get(P.altitude) > trans_alt
-                        if above then
-                            if not loop.altAbove10kTransitionAnnounced then
-                                loop.altAbove10kTransitionAnnounced = true
-                                return true
-                            end
-                        else
-                            loop.altAbove10kTransitionAnnounced = false
+                        if not loop.climbTransitionAccepted then
+                            loop.climbTransitionAccepted = isCrossingTransition(
+                                loop,
+                                trans_alt,
+                                get(P.altitude),
+                                get(P.verticalspeed),
+                                false
+                            )
                         end
-                        return false
+                        if not loop.climbTransitionAccepted then
+                            return false
+                        end
+
+                        if not loop.climbTransitionAnnouncementQueued then
+                            P.commandtableentry(def.TEXT, "Passing Transition Altitude")
+                            loop.climbTransitionAnnouncementQueued = true
+                        end
+
+                        local standardRequired = P.configvalues[def.CONFIGAUTOBARO] == def.ON
+                            and get(P.fmccruisealt) > trans_alt
+                        if not standardRequired then return true end
+                        return P.isbarostandardset()
                     end,
-                    ensureConfirmInAdviceMode = true,
-                    confirm = "Passing Transition Altitude",
-                    nextStep = 'set_qnh_standard'
+                    branch = function(loop)
+                        if loop.climbTransitionAccepted then return false end
+                        return 'wait_for_transition'
+                    end,
+                    advice = "Set Q N H to Standard",
+                    advicePending = function(loop)
+                        local ta = get(P.fmctransalt)
+                        return loop.climbTransitionAccepted == true and ta and ta > 0
+                            and P.configvalues[def.CONFIGAUTOBARO] == def.ON
+                            and get(P.fmccruisealt) > ta and not P.isbarostandardset()
+                    end,
+                    action = function() P.setbarostandard() end,
+                    confirm = function()
+                        local trans_alt = get(P.fmctransalt)
+                        if P.configvalues[def.CONFIGAUTOBARO] ~= def.ON
+                            or not trans_alt or trans_alt <= 0
+                            or get(P.fmccruisealt) <= trans_alt then
+                            return nil
+                        end
+                        return "Q N H checked Standard"
+                    end,
+                    nextStep = nil
                 },
+                -- Kept for restoring an in-progress procedure saved by an older YAL build.
                 ['set_qnh_standard'] = {
                     skipIf = function() 
                         return (P.configvalues[def.CONFIGAUTOBARO] == def.OFF) or (get(P.fmccruisealt) <= get(P.fmctransalt))
@@ -4325,10 +4692,14 @@ function M.fillProcedureTable()
                     nextStep = 'check_rwy_suitability'
                 },
                 ['check_rwy_suitability'] = {
-                    action = function()
+                    action = function(loop)
                         if P.desmetar.metarfound then
                             if not helpers.shouldCheckRunwaySuitability(P.desmetar, get(P.desrwy), P.approachNavType) then
-                                P.commandtableentry(def.TEXT, "Check Destination Runway " .. helpers.formatRunwayDesignator(get(P.desrwy)))
+                                local runway, route = get(P.desrwy), P.conditionalRouteContext()
+                                P.queueProcedureInstruction(loop, "runway_check", "Check Destination Runway " .. helpers.formatRunwayDesignator(runway), function()
+                                    return P.conditionalRouteContext() == route and P.desmetar.metarfound
+                                        and not helpers.shouldCheckRunwaySuitability(P.desmetar, runway, P.approachNavType)
+                                end, true)
                             end
                         end
                     end,
@@ -4360,7 +4731,11 @@ function M.fillProcedureTable()
                         if not runwayValid and not hasRunwayLeg then
                             if loop and not loop.approachReminderIssued then
                                 local runwayDisplay = helpers.addspaces(destRunway)
-                                P.commandtableentry(def.TEXT, "Select Approach for Runway " .. runwayDisplay .. " at " .. helpers.spellNato(destIcao))
+                                local route = P.conditionalRouteContext()
+                                P.queueProcedureInstruction(loop, "route_issue", "Select Approach for Runway " .. runwayDisplay .. " at " .. helpers.spellNato(destIcao), function()
+                                    return P.conditionalRouteContext() == route and P.probeProcedureStep(loop,
+                                        P.proceduretable[loop.lock].steps[loop.currentStepName], P.proceduretable[loop.lock])
+                                end)
                                 loop.approachReminderIssued = true
                             end
                             return false
@@ -4386,7 +4761,11 @@ function M.fillProcedureTable()
                             end
                             local prevLeg = prevLegRaw and helpers.replaceRunwayPrefix(prevLegRaw) or ""
                             local suffix = (prevLeg ~= "") and (" after " .. prevLeg) or ""
-                            P.commandtableentry(def.TEXT, "Discontinuity" .. suffix .. " before approach")
+                            local route = P.conditionalRouteContext()
+                            P.queueProcedureInstruction(loop, "route_issue", "Discontinuity" .. suffix .. " before approach", function()
+                                return P.conditionalRouteContext() == route and P.probeProcedureStep(loop,
+                                    P.proceduretable[loop.lock].steps[loop.currentStepName], P.proceduretable[loop.lock])
+                            end)
                             return false
                         end
 
@@ -4404,7 +4783,11 @@ function M.fillProcedureTable()
 
                         if cruiseAlt and cruiseAlt > 0 and remainingDistance and remainingDistance > 0 and todDistance and todDistance > 0 then
                             if todDistance > (remainingDistance + tolerance) then
-                                P.commandtableentry(def.TEXT, "Verify F M C route extends beyond Top of Descent")
+                                local route = P.conditionalRouteContext()
+                                P.queueProcedureInstruction(loop, "route_issue", "Verify F M C route extends beyond Top of Descent", function()
+                                    return P.conditionalRouteContext() == route and P.probeProcedureStep(loop,
+                                        P.proceduretable[loop.lock].steps[loop.currentStepName], P.proceduretable[loop.lock])
+                                end)
                                 return false
                             end
                         end
@@ -4417,41 +4800,83 @@ function M.fillProcedureTable()
                 },
                 ['wait_for_transition'] = {
                     skipIf = function() return get(P.fmccruisealt) <= get(P.fmctranslvl) end,
-                    check = function(loop) 
+                    check = function(loop)
                         local transition_level = get(P.fmctranslvl)
                         if (transition_level == nil) or (transition_level <= 0) or (transition_level > 25000) then
-                            loop.descentTransitionLevelAnnounced = false
+                            loop.descentTransitionAccepted = nil
+                            loop.descentTransitionAnnouncementQueued = nil
+                            loop.descentTransitionObservedAbove = nil
                             return false
                         end
 
-                        local below = (get(P.altitude) < transition_level)
-                        if below then
-                            if not loop.descentTransitionLevelAnnounced then
-                                loop.descentTransitionLevelAnnounced = true
-                                return true
-                            end
-                        else
-                            loop.descentTransitionLevelAnnounced = false
+                        if not loop.descentTransitionAccepted then
+                            loop.descentTransitionAccepted = isCrossingTransition(
+                                loop,
+                                transition_level,
+                                get(P.altitude),
+                                get(P.verticalspeed),
+                                true
+                            )
                         end
-                        return false
+                        if not loop.descentTransitionAccepted then
+                            return false
+                        end
+
+                        if not loop.descentTransitionAnnouncementQueued then
+                            P.commandtableentry(def.TEXT, "Passing Transition Level")
+                            loop.descentTransitionAnnouncementQueued = true
+                        end
+
+                        if P.configvalues[def.CONFIGAUTOBARO] ~= def.ON then return true end
+                        local _, baropastmp = P.getlocalqnh(def.ARRIVAL)
+                        return P.isbarolocalqnhset(baropastmp)
                     end,
-                    ensureConfirmInAdviceMode = true,
-                    confirm = "Passing Transition Level",
-                    nextStep = 'set_qnh_local'
+                    branch = function(loop)
+                        if loop.descentTransitionAccepted then return false end
+                        return 'wait_for_transition'
+                    end,
+                    advicePending = function(loop)
+                        local tl = get(P.fmctranslvl)
+                        if not loop.descentTransitionAccepted or not tl or tl <= 0 or tl > 25000
+                            or P.configvalues[def.CONFIGAUTOBARO] ~= def.ON then return false end
+                        local _, qnh = P.getlocalqnh(def.ARRIVAL)
+                        return not P.isbarolocalqnhset(qnh)
+                    end,
+                    advice = function()
+                        local baroinchtmp, baropastmp = P.getlocalqnh(def.ARRIVAL)
+                        if get(P.baroinhpa) == def.ON then
+                            return "Set Q N H " .. helpers.addspaces(helpers.formatQnhValue(baropastmp, true))
+                        end
+                        return "Set Q N H " .. helpers.addspaces(helpers.formatQnhValue(baroinchtmp, false))
+                    end,
+                    action = function()
+                        local baroinchtmp, _ = P.getlocalqnh(def.ARRIVAL)
+                        P.setbarolocalinhg(baroinchtmp)
+                    end,
+                    confirm = function()
+                        if P.configvalues[def.CONFIGAUTOBARO] ~= def.ON then return nil end
+                        local baroinchtmp, baropastmp = P.getlocalqnh(def.ARRIVAL)
+                        if get(P.baroinhpa) == def.ON then
+                            return "Q N H checked and " .. helpers.addspaces(helpers.formatQnhValue(baropastmp, true))
+                        end
+                        return "Q N H checked and " .. helpers.addspaces(helpers.formatQnhValue(baroinchtmp, false))
+                    end,
+                    nextStep = nil
                 },
+                -- Kept for restoring an in-progress procedure saved by an older YAL build.
                 ['set_qnh_local'] = {
                     skipIf = function() return P.configvalues[def.CONFIGAUTOBARO] == def.OFF end,
                     check = function()
                         local tl = get(P.fmctranslvl)
                         if (tl == nil) or (tl <= 0) or (tl > 25000) then return false end 
-                        if (get(P.altitude) >= tl) then return false end 
+                        if (get(P.altitude) >= (tl - 100)) then return false end
                         local _, baropastmp = P.getlocalqnh(def.ARRIVAL)
                         return P.isbarolocalqnhset(baropastmp)
                     end,
                     advice = function()
                         local tl = get(P.fmctranslvl)
                         if (tl == nil) or (tl <= 0) or (tl > 25000) then return false end 
-                        if (get(P.altitude) >= tl) then return false end 
+                        if (get(P.altitude) >= (tl - 100)) then return false end
                         local baroinchtmp, baropastmp = P.getlocalqnh(def.ARRIVAL)
                         if (get(P.baroinhpa) == def.ON) then
                             return "Set Q N H " .. helpers.addspaces(helpers.formatQnhValue(baropastmp, true))
@@ -4462,7 +4887,7 @@ function M.fillProcedureTable()
                     action = function()
                         local tl = get(P.fmctranslvl)
                         if (tl == nil) or (tl <= 0) or (tl > 25000) then return end 
-                        if (get(P.altitude) >= tl) then return end 
+                        if (get(P.altitude) >= (tl - 100)) then return end
                         local baroinchtmp, _ = P.getlocalqnh(def.ARRIVAL)
                         P.setbarolocalinhg(baroinchtmp)
                     end,
@@ -4489,6 +4914,9 @@ function M.fillProcedureTable()
             allowedState = def.AIRONLY,
             requiredFlightstate = { def.FLIGHTSTATECRUISE, def.FLIGHTSTATEAPPROACH },
             skipCondition = nil,
+            transitionConditions = {
+                { condition = function() return P.isArrivalBelow2500Gate() end, silent = true }
+            },
             prerequisiteChecks = {
                 { check = function() return get(P.airgroundsensor) == def.OFF end, 
                   failMsg = "Procedure only available Inflight" },
@@ -4575,6 +5003,9 @@ function M.fillProcedureTable()
             allowedState = def.AIRONLY,
             requiredFlightstate = { def.FLIGHTSTATECRUISE, def.FLIGHTSTATEAPPROACH },
             skipCondition = nil,
+            transitionConditions = {
+                { condition = function() return P.isArrivalBelow1000Gate() end, silent = true }
+            },
             prerequisiteChecks = {
                 { check = function() return get(P.airgroundsensor) == def.OFF end, 
                   failMsg = "Procedure only available Inflight" }
@@ -4639,22 +5070,58 @@ function M.fillProcedureTable()
                     nextStep = 'set_app_flaps'
                 },
                 ['set_app_flaps'] = {
-                    check = function() return (get(P.appflapsset) == def.ON) or (get(P.appflaps) == 0) end,
-                    advice = function() return "Set Flaps " .. tostring(get(P.appflaps)) end,
-                    action = function() helpers.command_once("laminar/B738/push_button/flaps_" .. tostring(get(P.appflaps))) end,
+                    check = function(loop)
+                        local target = helpers.roundnumber(tonumber(get(P.appflaps)) or 0, 0)
+                        if target <= 0 then return true end
+                        local actual = helpers.convflaplevertoflappos(get(P.flapleverpos))
+                        if actual > target then
+                            local mismatchKey = tostring(target) .. "|" .. tostring(actual)
+                            if loop and not loop.speechProbe and loop.appFlapsMismatchKey ~= mismatchKey then
+                                helpers.logInfoTS(
+                                    "B1000 landing flaps mismatch: FMC target=" .. tostring(target) ..
+                                    " actual lever=" .. tostring(actual) ..
+                                    "; automatic flap retraction inhibited.")
+                                loop.appFlapsMismatchKey = mismatchKey
+                            end
+                            return false
+                        elseif loop then
+                            loop.appFlapsMismatchKey = nil
+                        end
+                        return get(P.appflapsset) == def.ON
+                    end,
+                    advice = function()
+                        local target = helpers.roundnumber(tonumber(get(P.appflaps)) or 0, 0)
+                        local actual = helpers.convflaplevertoflappos(get(P.flapleverpos))
+                        if target > 0 and actual > target then
+                            return "Landing flaps and V REF mismatch. F M C Flaps " ..
+                                tostring(target) .. ", actual Flaps " .. tostring(actual)
+                        end
+                        return "Set Flaps " .. tostring(target)
+                    end,
+                    action = function(loop)
+                        local target = helpers.roundnumber(tonumber(get(P.appflaps)) or 0, 0)
+                        local actual = helpers.convflaplevertoflappos(get(P.flapleverpos))
+                        if target <= 0 then return end
+                        if actual > target then
+                            return
+                        end
+                        helpers.command_once("laminar/B738/push_button/flaps_" .. tostring(target))
+                    end,
                     confirm = function() return "Flaps checked and " .. tostring(get(P.appflaps)) end,
                     nextStep = 'check_mcp_speed_vapp'
                 },
                 ['check_mcp_speed_vapp'] = {
-                    check = function(loop)
-                        local vref = loop and loop.appvrefcalc or get(P.vref) or 0
-                        local customCalcOn = P.configvalues[def.CONFIGCUSTOMAPPROACHCALC] == def.ON
-                        local windcorr = customCalcOn and 0 or ((loop and loop.appwindcorr) or get(P.vrefapproachwindcorr) or 0)
-                        local target = tonumber(vref) or 0
-                        target = target + (tonumber(windcorr) or 0)
-                        if target <= 0 then return true end -- nichts bekannt, weiter
+                    advicePending = function()
+                        local target = P.getApproachMcpSpeedTarget()
+                        if not target then return false end
+                        local current = helpers.roundnumber(tonumber(get(P.mcpspeed)) or 0, 0)
+                        return current < target or current > target + 5
+                    end,
+                    check = function()
+                        local target = P.getApproachMcpSpeedTarget()
+                        if not target then return true end -- nichts bekannt, weiter
 
-                        local mcp = get(P.mcpspeed) or 0
+                        local mcp = helpers.roundnumber(tonumber(get(P.mcpspeed)) or 0, 0)
                         local tol = 5 -- kts oberhalb VAPP
                         if mcp <= 0 then return false end
 
@@ -4669,40 +5136,42 @@ function M.fillProcedureTable()
 
                         return false
                     end,
-                    advice = function(loop)
-                        local vref = loop and loop.appvrefcalc or get(P.vref) or 0
-                        local customCalcOn = P.configvalues[def.CONFIGCUSTOMAPPROACHCALC] == def.ON
-                        local windcorr = customCalcOn and 0 or ((loop and loop.appwindcorr) or get(P.vrefapproachwindcorr) or 0)
-                        local target = tonumber(vref) or 0
-                        target = target + (tonumber(windcorr) or 0)
-                        if target <= 0 then return "Check M C P Speed" end
-                        return "Set M C P Speed " .. helpers.addspaces(helpers.roundnumber(target))
+                    advice = function()
+                        local target = P.getApproachMcpSpeedTarget()
+                        if not target then return "Check M C P Speed" end
+                        return "Set M C P Speed " .. helpers.addspaces(target)
                     end,
-                    confirm = function(loop)
-                        local vref = loop and loop.appvrefcalc or get(P.vref) or 0
-                        local customCalcOn = P.configvalues[def.CONFIGCUSTOMAPPROACHCALC] == def.ON
-                        local windcorr = customCalcOn and 0 or ((loop and loop.appwindcorr) or get(P.vrefapproachwindcorr) or 0)
-                        local target = tonumber(vref) or 0
-                        target = target + (tonumber(windcorr) or 0)
-                        if target <= 0 then return "M C P Speed check skipped" end
-                        local mcp = get(P.mcpspeed) or 0
+                    confirm = function()
+                        local target = P.getApproachMcpSpeedTarget()
+                        if not target then return "M C P Speed check skipped" end
+                        local mcp = helpers.roundnumber(tonumber(get(P.mcpspeed)) or 0, 0)
                         local tol = 5
                         if mcp >= target and mcp <= (target + tol) then
-                            return "M C P Speed checked " .. helpers.addspaces(helpers.roundnumber(mcp))
+                            return "M C P Speed checked " .. helpers.addspaces(mcp)
                         end
                         return false
                     end,
                     nextStep = 'set_mcp_heading'
                 },
                 ['set_mcp_heading'] = {
+                    skipIf = function()
+                        if P.shouldSkipB1000McpHeadingForAutoSync() then
+                            if not P.speechProbeActive then
+                                helpers.logInfoTS(
+                                    "set_mcp_heading: Skipping, Auto Heading Sync owns the heading bug while AP lateral guidance is active.")
+                            end
+                            return true
+                        end
+                        return false
+                    end,
                     check = function()
                         local headingrounded = getMcpHeadingTarget()
                         if not headingrounded then
-                            helpers.logInfoTS("set_mcp_heading: Skipping, no valid runway heading found to check against.")
+                            if not P.speechProbeActive then helpers.logInfoTS("set_mcp_heading: Skipping, no valid runway heading found to check against.") end
                             return true
                         end
                         if get(P.aphdgselstat) ~= def.OFF then
-                            helpers.logInfoTS("set_mcp_heading: Skipping, HDG SEL mode is active.")
+                            if not P.speechProbeActive then helpers.logInfoTS("set_mcp_heading: Skipping, HDG SEL mode is active.") end
                             return true
                         end
                         return (headingrounded == get(P.mcpheading))
@@ -4741,7 +5210,8 @@ function M.fillProcedureTable()
                             return math.abs(current - missedappalttmp) <= 100
                         else
                             if loop and not loop.missedAppAltInvalidWarned then
-                                P.commandtableentry(def.TEXT, "Missed Approach Altitude missing or invalid")
+                                P.queueProcedureInstruction(loop, "missed_altitude", "Missed Approach Altitude missing or invalid",
+                                    function() return getMissedApproachAlt(loop) <= 1000 end, true)
                                 loop.missedAppAltInvalidWarned = true
                             end
                             return true
@@ -4803,7 +5273,8 @@ function M.fillProcedureTable()
             number = 24,
             name = "Go Around",
             cycable = false,
-            speakname = true,
+            speakname = false,
+            repeatable = true,
             set = false,
             loop = 2,
             prerequisite = nil,
@@ -4823,12 +5294,16 @@ function M.fillProcedureTable()
             steps = {
                 ['announce_goaround'] = {
                     action = function()
+                        P.notifyAutoUnicomGoAround()
                         local loop1 = P.loopStateTables and P.loopStateTables[1]
                         if loop1 and loop1.lock ~= def.NOPROCEDURE then
-                            helpers.logInfoTS("Go Around: aborting active procedure on Loop 1 (ID: " .. tostring(loop1.lock) .. ").")
-                            loop1.procedureabort = true
-                            loop1.procedureskipstep = false
-                            loop1.setonabort = false
+                            local abortedProcId = loop1.lock
+                            helpers.logInfoTS("Go Around: immediately stopping active procedure on Loop 1 (ID: " .. tostring(abortedProcId) .. ").")
+                            P.clearProcedureQueuedSpeech(loop1, "procedure")
+                            P.stopChildProceduresForParent(1, abortedProcId, false)
+                            P.resetLoopState(loop1)
+                            loop1.lock = def.NOPROCEDURE
+                            P.saveLoopState(loop1, 1)
                         end
                         if P.proceduretable[def.RADIOALTITUDEB2500PROCEDURE] then
                             P.proceduretable[def.RADIOALTITUDEB2500PROCEDURE].set = false
@@ -4836,20 +5311,25 @@ function M.fillProcedureTable()
                         if P.proceduretable[def.RADIOALTITUDEB1000PROCEDURE] then
                             P.proceduretable[def.RADIOALTITUDEB1000PROCEDURE].set = false
                         end
-                        P.commandtableentry(def.TEXT, "Go Around")
+                        P.commandtableentry(
+                            def.TEXT,
+                            "Go Around activated",
+                            P.procedureSpeechKey(def.GOAROUNDPROCEDURE, "announce_goaround", "activation"),
+                            2)
                     end,
-                    confirm = "Go Around acknowledged",
                     nextStep = 'set_goaround_speed'
                 },
                 ['set_goaround_speed'] = {
-                    action = function()
+                    action = function(loop)
                         local vref = get(P.vref) or 0
                         local gaSpeed = vref + 20
                         if gaSpeed > 0 then
                             if (P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON) and (P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON) then
                                 set(P.mcpspeed, gaSpeed)
                             end
-                            P.commandtableentry(def.TEXT, "Set M C P Speed " .. tostring(gaSpeed))
+                            P.queueProcedureInstruction(loop, "speed", "Set M C P Speed " .. tostring(gaSpeed), function()
+                                return (get(P.vref) or 0) + 20 == gaSpeed and get(P.mcpspeed) ~= gaSpeed
+                            end, true)
                         end
                     end,
                     confirm = function()
@@ -4872,7 +5352,6 @@ function M.fillProcedureTable()
                             set(P.gearhandlepos, def.GEARUP)
                         end
                     end,
-                    confirm = "Gear checked Up",
                     nextStep = 'set_missed_altitude'
                 },
                 ['set_missed_altitude'] = {
@@ -4883,7 +5362,8 @@ function M.fillProcedureTable()
                             return math.abs(current - missedappalttmp) <= 100
                         else
                             if loop and not loop.missedAppAltInvalidWarned then
-                                P.commandtableentry(def.TEXT, "Missed Approach Altitude missing or invalid")
+                                P.queueProcedureInstruction(loop, "missed_altitude", "Missed Approach Altitude missing or invalid",
+                                    function() return getMissedApproachAlt(loop) <= 1000 end, true)
                                 loop.missedAppAltInvalidWarned = true
                             end
                             return true
@@ -4920,7 +5400,7 @@ function M.fillProcedureTable()
                     nextStep = 'check_missed_route_discontinuity'
                 },
                                ['check_missed_route_discontinuity'] = {
-                    action = function()
+                    action = function(loop)
                         local legs = get(P.fmslegs)
                         local destRunway = get(P.desrwy)
                         if type(legs) ~= "string" or legs == "" or not helpers.isvalidrwy(destRunway) then
@@ -4941,7 +5421,9 @@ function M.fillProcedureTable()
                         end
 
                         if discoAfterRunway then
-                            P.commandtableentry(def.TEXT, "Discontinuity after runway before missed approach")
+                            P.queueProcedureInstruction(loop, "route_issue", "Discontinuity after runway before missed approach", function()
+                                return get(P.fmslegs) == legs and get(P.desrwy) == destRunway
+                            end, true)
                         end
                     end,
                     nextStep = 'set_flaps_15'
@@ -4949,10 +5431,22 @@ function M.fillProcedureTable()
                 ['set_flaps_15'] = {
                     check = function()
                         local flaps = get(P.flapleverpos)
-                        return flaps and flaps >= def.FLAPS15
+                        return flaps and flaps == def.FLAPS15
+                    end,
+                    advice = "Set Flaps 15",
+                    action = function()
+                        helpers.command_once("laminar/B738/push_button/flaps_15")
+                    end,
+                    confirm = "Flaps checked 15",
+                    nextStep = 'wait_gear_stowed'
+                },
+                ['wait_gear_stowed'] = {
+                    check = function()
+                        return P.isGearFullyRetracted()
                     end,
                     advice = nil,
-                    confirm = "Flaps checked 15",
+                    action = nil,
+                    confirm = "Gear checked Up",
                     nextStep = 'accelerate_and_cleanup'
                 },
                 ['accelerate_and_cleanup'] = {
@@ -5280,7 +5774,7 @@ function M.fillProcedureTable()
             loop = 1, 
             prerequisite = function() return (get(P.airgroundsensor) == def.ON) end, 
             allowedState = def.GROUNDONLY, 
-            requiredFlightstate = def.FLIGHTSTATEAPPROACH, 
+            requiredFlightstate = { def.FLIGHTSTATEAPPROACH, def.FLIGHTSTATETAXITOGATE },
             skipCondition = nil,            
             prerequisiteChecks = {
                 { check = function() return get(P.battery) == def.ON end, 
@@ -5573,19 +6067,26 @@ function M.fillProcedureTable()
                     nextStep = 'verify_power_source_ready'
                 },
                 ['start_apu'] = {
-                    check = function() return apuStarterEngaged() end,
+                    check = function() return P.apuStartRequested() end,
                     action = function() pressApuStarter() end,
                     advice = "Start A P U",
-                    confirm = "A P U checked and Started",
                     nextStep = 'start_apu_2'
                 },                
                 ['start_apu_2'] = {
+                    check = function() return P.apuStartRequested() end,
                     action = function() pressApuStarter() end,
+                    advice = "Start A P U",
+                    nextStep = 'wait_apu_spoolup'
+                },
+                ['wait_apu_spoolup'] = {
+                    skipIf = function() return P.apurunning() >= def.APUOFFBUS end,
+                    check = function() local _, runningUp = P.apurunning(); return runningUp end,
+                    confirm = function() return P.takeApuRunupConfirmation() end,
                     nextStep = 'wait_apu_runup'
                 },          
                 ['wait_apu_runup'] = {
                     check = function() return P.apurunning() >= def.APUOFFBUS end,
-                    confirm = "A P U Running Up",
+                    confirm = "A P U Available",
                     nextStep = 'set_apu_gen'
                 },
                 ['set_apu_gen'] = {
@@ -5644,18 +6145,6 @@ function M.fillProcedureTable()
                         end
                         return false
                     end,
-                    nextStep = 'set_engine_bleeds_off'
-                },
-                ['set_engine_bleeds_off'] = {
-                    check = function()
-                        return (get(P.bleedair1pos) == def.OFF) and (get(P.bleedair2pos) == def.OFF)
-                    end,
-                    action = function()
-                        if (get(P.bleedair1pos) ~= def.OFF) then helpers.command_once("laminar/B738/toggle_switch/bleed_air_1") end
-                        if (get(P.bleedair2pos) ~= def.OFF) then helpers.command_once("laminar/B738/toggle_switch/bleed_air_2") end
-                    end,
-                    advice = "Set Both Engine Bleeds Off",
-                    confirm = "Both Engine Bleeds checked Off",
                     nextStep = 'view_throttle'
                 },
                 ['view_throttle'] = {
@@ -5687,7 +6176,7 @@ function M.fillProcedureTable()
                     skipIf = function()
                         local wx = P.desmetar.decodedmetar
                         local tat_c = P.tatdegc and get(P.tatdegc) or nil
-                        return helpers.isGroundIcingCondition(wx, tat_c)
+                        return P.shouldKeepGroundAntiIceOn(wx, tat_c)
                     end,
                     check = function()
                         return (get(P.eng1heatpos) == def.OFF)
@@ -5696,18 +6185,18 @@ function M.fillProcedureTable()
                     end,
                     action = function() P.iceprotection(def.OFF) end,
                     advice = "Set Anti Ice Off",
-                    nextStep = 'set_engine_bleeds_off_final'
+                    nextStep = 'set_engine_bleeds_on'
                 },
-                ['set_engine_bleeds_off_final'] = {
+                ['set_engine_bleeds_on'] = {
                     check = function()
-                        return (get(P.bleedair1pos) == def.OFF) and (get(P.bleedair2pos) == def.OFF)
+                        return (get(P.bleedair1pos) == def.ON) and (get(P.bleedair2pos) == def.ON)
                     end,
                     action = function()
-                        if (get(P.bleedair1pos) ~= def.OFF) then helpers.command_once("laminar/B738/toggle_switch/bleed_air_1") end
-                        if (get(P.bleedair2pos) ~= def.OFF) then helpers.command_once("laminar/B738/toggle_switch/bleed_air_2") end
+                        if (get(P.bleedair1pos) ~= def.ON) then helpers.command_once("laminar/B738/toggle_switch/bleed_air_1") end
+                        if (get(P.bleedair2pos) ~= def.ON) then helpers.command_once("laminar/B738/toggle_switch/bleed_air_2") end
                     end,
-                    advice = "Set Both Engine Bleeds Off",
-                    confirm = "Both Engine Bleeds checked Off",
+                    advice = "Set Both Engine Bleeds On",
+                    confirm = "Both Engine Bleeds checked On",
                     nextStep = 'center_pumps_off'
                 },
                 ['center_pumps_off'] = {
@@ -5754,13 +6243,13 @@ function M.fillProcedureTable()
                         end
                         return "Wing Tank Fuel Pumps checked Off"
                     end,
-                    nextStep = 'hyd_pumps_off'
+                    nextStep = 'eng_hyd_pumps_on'
                 },
-                ['hyd_pumps_off'] = {
-                    check = function() return (get(P.hydro1pos) == def.OFF) and (get(P.hydro2pos) == def.OFF) end,
-                    action = function() set(P.hydro1pos, def.OFF); set(P.hydro2pos, def.OFF) end,
-                    advice = "Switch Both Engine-Driven Hydraulic Pumps Off",
-                    confirm = "Both Engine-Driven Hydraulic Pumps checked Off",
+                ['eng_hyd_pumps_on'] = {
+                    check = function() return (get(P.hydro1pos) == def.ON) and (get(P.hydro2pos) == def.ON) end,
+                    action = function() set(P.hydro1pos, def.ON); set(P.hydro2pos, def.ON) end,
+                    advice = "Set Both Engine-Driven Hydraulic Pumps On",
+                    confirm = "Both Engine-Driven Hydraulic Pumps checked On",
                     nextStep = 'elec_hyd_pumps_off'
                 },
                 ['elec_hyd_pumps_off'] = {
@@ -5847,7 +6336,7 @@ function M.fillProcedureTable()
                     skipIf = function()
                         local wx = P.desmetar.decodedmetar
                         local tat_c = P.tatdegc and get(P.tatdegc) or nil
-                        return helpers.isGroundIcingCondition(wx, tat_c)
+                        return P.shouldKeepGroundAntiIceOn(wx, tat_c)
                     end,
                     check = function()
                         return (get(P.eng1heatpos) == def.OFF)
@@ -5880,13 +6369,13 @@ function M.fillProcedureTable()
                     end,
                     advice = "Set Wing Tank Pumps Off",
                     confirm = "Wing Tank Pumps checked Off",
-                    nextStep = 'hyd_pumps_off'
+                    nextStep = 'eng_hyd_pumps_on'
                 },
-                ['hyd_pumps_off'] = {
-                    check = function() return (get(P.hydro1pos) == def.OFF) and (get(P.hydro2pos) == def.OFF) end,
-                    action = function() set(P.hydro1pos, def.OFF); set(P.hydro2pos, def.OFF) end,
-                    advice = "Switch Both Hydraulic Pumps Off",
-                    confirm = "Both Hydraulic Pumps checked Off",
+                ['eng_hyd_pumps_on'] = {
+                    check = function() return (get(P.hydro1pos) == def.ON) and (get(P.hydro2pos) == def.ON) end,
+                    action = function() set(P.hydro1pos, def.ON); set(P.hydro2pos, def.ON) end,
+                    advice = "Set Both Engine-Driven Hydraulic Pumps On",
+                    confirm = "Both Engine-Driven Hydraulic Pumps checked On",
                     nextStep = 'elec_hyd_pumps_off'
                 },
                 ['elec_hyd_pumps_off'] = {
@@ -6119,9 +6608,12 @@ function M.fillProcedureTable()
             set = false, 
             loop = 3, 
             prerequisite = nil, 
-            allowedState = nil, 
+            allowedState = def.AIRONLY,
             requiredFlightstate = { def.FLIGHTSTATECRUISE, def.FLIGHTSTATEAPPROACH, def.FLIGHTSTATEINITIALCLIMB }, 
             skipCondition = nil,
+            transitionConditions = {
+                { condition = function() return P.isArrivalBelow2500Gate() end, silent = true }
+            },
             repeatable = true, 
             startStep = 'view_fms',
             steps = {
@@ -6151,6 +6643,10 @@ function M.fillProcedureTable()
                 },
                 ['find_navdata'] = {
                     branch = function(loop, procData)
+                        if loop.generatedFinalId then
+                            P.clearProcedureQueuedSpeech(loop, "step")
+                        end
+                        loop.ianPreparationSelectionKey = P.getApproachPreparationSelectionKey()
                         local selectedAppId = nil
                         local selectedAppContextId = nil
                         if P.fmsselectedapp then
@@ -6171,6 +6667,10 @@ function M.fillProcedureTable()
                         if approachStatus == "mod_pending" then
                             return 'find_navdata'
                         end
+                        if approachStatus == "scat_invalid" then
+                            resetSetIlsResolutionState(loop)
+                            return 'announce_scat_unavailable'
+                        end
                         if approachStatus == "accepted" then
                             resetSetIlsResolutionState(loop)
                             loop.approachRefAccepted = true
@@ -6178,21 +6678,38 @@ function M.fillProcedureTable()
                             loop.apiNavdata = approachNavdata
                             loop.navdatatableindices = {}
                             loop.detectedApproach = buildApproachRefDetectedVariant(approachSnapshot)
+                            if refdata.isApproachRefGeneratedFinal and refdata.isApproachRefGeneratedFinal(approachSnapshot) then
+                                loop.generatedFinalId = approachSnapshot.generated_final_id
+                                loop.generatedFinalContext = {
+                                    selection = loop.ianPreparationSelectionKey,
+                                    procedure = approachSnapshot.procedure_id,
+                                    airport = approachSnapshot.airport,
+                                    runway = approachSnapshot.runway
+                                }
+                                loop.apiNavdata, loop.detectedApproach = nil, nil
+                                return 'announce_no_approach'
+                            end
                             helpers.logDebugTS(string.format(
-                                "SetIlsResolve: selectedApp=%s source=zibo_approach_ref_api seq=%s selected=%s navValid=%s chosenType=%s chosenId=%s chosenRwy=%s courseValid=%s course=%s reference=%s",
+                                "SetIlsResolve: selectedApp=%s source=zibo_approach_ref_api seq=%s selected=%s navValid=%s procedureType=%s chosenType=%s chosenId=%s chosenRwy=%s courseValid=%s course=%s reference=%s courseOnlyNonPrecision=%s",
                                 tostring(selectedAppId),
                                 tostring(approachSnapshot and approachSnapshot.update_seq or nil),
                                 tostring(approachSnapshot and approachSnapshot.selected or false),
                                 tostring(approachSnapshot and approachSnapshot.nav_valid or false),
+                                tostring(approachSnapshot and approachSnapshot.procedure_type or nil),
                                 tostring(approachNavdata and approachNavdata[def.DESTNAVTYPE] or nil),
                                 tostring(approachNavdata and approachNavdata[def.DESTNAVID] or nil),
                                 tostring(approachSnapshot and approachSnapshot.runway or nil),
                                 tostring(approachSnapshot and approachSnapshot.course_valid or false),
                                 tostring(approachSnapshot and approachSnapshot.course_deg or nil),
-                                tostring(approachSnapshot and approachSnapshot.course_reference or nil)
+                                tostring(approachSnapshot and approachSnapshot.course_reference or nil),
+                                tostring(approachSnapshot and approachSnapshot.course_only_non_precision or false)
                             ))
-                            if approachSnapshot and approachSnapshot.nav_valid and approachNavdata then
+                            if approachSnapshot and (approachSnapshot.nav_valid or approachSnapshot.scat_available)
+                                and approachNavdata then
                                 return 'announce_approach_type'
+                            end
+                            if approachSnapshot and approachSnapshot.procedure_type == "SCAT-I" then
+                                return 'announce_scat_unavailable'
                             end
                             return 'announce_no_approach'
                         end
@@ -6337,9 +6854,34 @@ function M.fillProcedureTable()
                         end
                     end
                 },
+                ['announce_scat_unavailable'] = {
+                    action = function(loop, procData)
+                        P.commandtableentry(def.TEXT, "S C A T One approach unavailable. Check S C A T One tablet option and approach data")
+                    end,
+                    runActionInAdviceMode = true,
+                    nextStep = nil
+                },
                 ['announce_no_approach'] = {
                     action = function(loop, procData) 
                         local runwayFormatted = helpers.formatRunwayDesignator(get(P.desrwy))
+                        if loop.generatedFinalId then
+                            local snapshot = P.getSetIlsGeneratedSnapshot(loop)
+                            if not snapshot then return end
+                            local finalId = loop.generatedFinalId
+                            local plan = buildSetIlsPlan(loop)
+                            local message = "F M C generated final Runway " .. runwayFormatted
+                                .. ". F M C guidance, no approach frequency or channel"
+                            if plan.guidanceMessage then message = message .. ". " .. plan.guidanceMessage end
+                            local ianCapable = snapshot.generated_ian_capable
+                            local ianInstalled = get(P.iannotinstalled)
+                            P.queueProcedureInstruction(loop, "generated_final", message, function()
+                                local current = P.getSetIlsGeneratedSnapshot(loop)
+                                return current ~= nil and current.generated_final_id == finalId
+                                    and current.generated_ian_capable == ianCapable
+                                    and get(P.iannotinstalled) == ianInstalled
+                            end, true)
+                            return
+                        end
                         local selectedAppId = nil
                         if P.fmsselectedapp then
                             selectedAppId = normalizeSelectedApproachId(get(P.fmsselectedapp))
@@ -6347,8 +6889,31 @@ function M.fillProcedureTable()
                         local selectedNavType = navTypeFromSelectedApproachId(selectedAppId)
                         local detectedNavType = loop and loop.detectedApproach and loop.detectedApproach.navType or nil
                         local requestedNavType = selectedNavType or detectedNavType
+                        local approachSnapshot = loop and loop.approachRefAccepted and loop.approachRefSnapshot or nil
+                        local normalCourseOnlyRnav = isSetIlsNormalCourseOnlyRnav(loop)
+                        local courseOnlyNonPrecision = isSetIlsCourseOnlyNonPrecision(loop)
+                        local courseOnlyLabel = setIlsCourseOnlyProcedureLabel(loop)
                         local noApproachText = "Runway " .. runwayFormatted .. " has no Precision Approach"
-                        if requestedNavType == def.NAVTYPERNAV
+                        if courseOnlyNonPrecision and courseOnlyLabel then
+                            noApproachText = "Runway " .. runwayFormatted .. " has "
+                                .. courseOnlyLabel .. " Approach"
+                        elseif normalCourseOnlyRnav then
+                            local parsedApproach = parseSelectedApproachId(selectedAppId)
+                            local approachLabel = "R N A V"
+                            if approachSnapshot and approachSnapshot.procedure_class_valid
+                                and approachSnapshot.rnp_ar then
+                                approachLabel = "R N P Authorization Required"
+                            end
+                            if parsedApproach and parsedApproach.suffix and parsedApproach.suffix ~= "" then
+                                approachLabel = approachLabel .. " " .. helpers.spellNato(parsedApproach.suffix)
+                            end
+                            noApproachText = approachLabel .. " Approach Runway " .. runwayFormatted
+                                .. ". F M C guidance, no frequency or channel tuning required"
+                            local plan = buildSetIlsPlan(loop)
+                            if plan and plan.guidanceMessage and plan.guidanceMessage ~= "" then
+                                noApproachText = noApproachText .. ". " .. plan.guidanceMessage
+                            end
+                        elseif requestedNavType == def.NAVTYPERNAV
                             or requestedNavType == def.NAVTYPELPV
                             or requestedNavType == def.NAVTYPEGLS then
                             noApproachText = "Runway " .. runwayFormatted .. " has no tunable approach frequency or channel"
@@ -6364,7 +6929,8 @@ function M.fillProcedureTable()
                             runwayKey = string.format("%02d", runwayRaw)
                         end
 
-                        if helpers.isvalidicao(destinationIcao) and runwayKey ~= "" then
+                        if not courseOnlyNonPrecision and requestedNavType ~= def.NAVTYPERNAV
+                            and helpers.isvalidicao(destinationIcao) and runwayKey ~= "" then
                             local cifpData = helpers.loadCIFP(destinationIcao)
                             if cifpData then
                                 local rnEntries = cifpData[def.NAVTYPERNAV]
@@ -6377,8 +6943,8 @@ function M.fillProcedureTable()
                             end
                         end
 
-                        local approachSnapshot = loop and loop.approachRefAccepted and loop.approachRefSnapshot or nil
-                        if approachSnapshot and approachSnapshot.selected and not approachSnapshot.nav_valid then
+                        if approachSnapshot and approachSnapshot.selected and not approachSnapshot.nav_valid
+                            and not normalCourseOnlyRnav and not courseOnlyNonPrecision then
                             local plan = buildSetIlsPlan(loop)
                             if plan and plan.guidanceMessage and plan.guidanceMessage ~= "" then
                                 P.commandtableentry(def.TEXT, plan.guidanceMessage)
@@ -6389,6 +6955,10 @@ function M.fillProcedureTable()
                     nextStep = 'announce_heading_only'
                 },
                 ['announce_heading_only'] = {
+                    skipIf = function(loop, procData)
+                        return loop.generatedFinalId ~= nil or isSetIlsNormalCourseOnlyRnav(loop)
+                            and shouldContinueSetIlsCourseOnly(loop)
+                    end,
                     action = function(loop, procData)
                         local course = getCachedApproachCourse(loop)
 
@@ -6416,6 +6986,8 @@ function M.fillProcedureTable()
                 },
                 ['finish_approach_course_only'] = {
                     branch = function(loop, procData)
+                        local resolve = P.setIlsGeneratedResolutionBranch(loop)
+                        if resolve then return resolve end
                         if shouldContinueSetIlsCourseOnly(loop) then
                             return 'view_main_panel'
                         end
@@ -6461,6 +7033,9 @@ function M.fillProcedureTable()
                         end
                         if isLP then
                             approachDescriptor = "RNAV (LP) Approach"
+                        end
+                        if navdata.isScatI then
+                            approachDescriptor = "S C A T One Approach"
                         end
                         if isLocalizerNavType(navtype) and navdata[def.DESTNAVDME] then
                             approachDescriptor = approachDescriptor .. " with DME"
@@ -6576,11 +7151,18 @@ function M.fillProcedureTable()
                     end,
                     check = function(loop, procData)
                         local plan = buildSetIlsPlan(loop)
+                        if plan.captTune and plan.captTune.type == "scat"
+                            and P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON
+                            and loop._scatCaptainSequence ~= loop.approachRefSnapshot.update_seq then
+                            return false
+                        end
                         return checkSetIlsCaptainTune(plan.captTune)
                     end,
                     action = function(loop, procData)
                         local plan = buildSetIlsPlan(loop)
-                        applySetIlsCaptainTune(plan.captTune)
+                        if applySetIlsCaptainTune(plan.captTune) and plan.captTune.type == "scat" then
+                            loop._scatCaptainSequence = loop.approachRefSnapshot.update_seq
+                        end
                     end,
                     advice = function(loop, procData)
                         local plan = buildSetIlsPlan(loop)
@@ -6602,11 +7184,18 @@ function M.fillProcedureTable()
                     end,
                     check = function(loop, procData)
                         local plan = buildSetIlsPlan(loop)
+                        if plan.foTune and plan.foTune.type == "scat"
+                            and P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON
+                            and loop._scatFoSequence ~= loop.approachRefSnapshot.update_seq then
+                            return false
+                        end
                         return checkSetIlsFoTune(plan.foTune)
                     end,
                     action = function(loop, procData)
                         local plan = buildSetIlsPlan(loop)
-                        applySetIlsFoTune(plan.foTune)
+                        if applySetIlsFoTune(plan.foTune) and plan.foTune.type == "scat" then
+                            loop._scatFoSequence = loop.approachRefSnapshot.update_seq
+                        end
                     end,
                     advice = function(loop, procData)
                         local plan = buildSetIlsPlan(loop)
@@ -6616,39 +7205,126 @@ function M.fillProcedureTable()
                         local plan = buildSetIlsPlan(loop)
                         return foTuneConfirmText(plan.foTune)
                     end,
+                    nextStep = 'set_capt_efis_vor2'
+                },
+                ['set_capt_efis_vor2'] = {
+                    skipIf = function(loop)
+                        local tune = buildSetIlsPlan(loop).foTune
+                        return not (tune and tune.type == "dme" and tune.useVorMode)
+                            or not checkSetIlsFoTune(tune)
+                            or P.getEfisVorSelectorPosition("capt", 2) == nil
+                    end,
+                    check = function() return P.isEfisVorSelected("capt", 2) end,
+                    action = function(loop)
+                        local tune = buildSetIlsPlan(loop).foTune
+                        if tune and tune.type == "dme" and tune.useVorMode and checkSetIlsFoTune(tune) then
+                            P.selectEfisVor("capt", 2)
+                        end
+                    end,
+                    advice = "Set Captain E F I S V O R two",
+                    confirm = "Captain E F I S V O R two checked",
+                    nextStep = 'set_fo_efis_vor2'
+                },
+                ['set_fo_efis_vor2'] = {
+                    skipIf = function(loop)
+                        local tune = buildSetIlsPlan(loop).foTune
+                        return not (tune and tune.type == "dme" and tune.useVorMode)
+                            or not checkSetIlsFoTune(tune)
+                            or P.getEfisVorSelectorPosition("fo", 2) == nil
+                    end,
+                    check = function() return P.isEfisVorSelected("fo", 2) end,
+                    action = function(loop)
+                        local tune = buildSetIlsPlan(loop).foTune
+                        if tune and tune.type == "dme" and tune.useVorMode and checkSetIlsFoTune(tune) then
+                            P.selectEfisVor("fo", 2)
+                        end
+                    end,
+                    advice = "Set Copilot E F I S V O R two",
+                    confirm = "Copilot E F I S V O R two checked",
                     nextStep = 'view_main_panel'
                 },
                 ['view_main_panel'] = {
                     view = function(loop, procData) return P.configvalues[def.CONFIGVIEWMAINPANEL] end,
+                    nextStep = 'prepare_ian_source'
+                },
+                -- Keep saved loop step IDs usable after an in-flight YAL reload.
+                ['prepare_capt_ian_source'] = {
+                    branch = function() return 'prepare_ian_source' end,
+                    nextStep = 'set_capt_course'
+                },
+                ['prepare_fo_ian_source'] = {
+                    branch = function() return 'prepare_ian_source' end,
+                    nextStep = 'set_capt_course'
+                },
+                ['prepare_ian_source'] = {
+                    skipIf = function(loop)
+                        if loop.generatedFinalId and not P.getSetIlsGeneratedSnapshot(loop) then return false end
+                        return not P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop))
+                            or P.getIanReceiverPreparation(P.getIanRelevantReceiver()) == nil
+                    end,
+                    check = function(loop)
+                        if loop.generatedFinalId and not P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop)) then return false end
+                        local tune = P.getIanReceiverPreparation(P.getIanRelevantReceiver())
+                        return tune and tune.ready or false
+                    end,
+                    branch = P.setIlsGeneratedResolutionBranch,
+                    action = function(loop)
+                        if P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop)) then
+                            P.prepareIanReceiver(P.getIanRelevantReceiver())
+                        end
+                    end,
+                    advice = function(loop)
+                        if not P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop)) then return false end
+                        return P.ianReceiverAdvice(P.getIanRelevantReceiver())
+                    end,
+                    confirm = function(loop)
+                        if not P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop)) then return false end
+                        local side = P.getIanRelevantReceiver()
+                        if not side then return false end
+                        return (side == def.MMRCAPTAIN and "Captain" or "Copilot")
+                            .. " N A V source checked for I A N"
+                    end,
                     nextStep = 'set_capt_course'
                 },
                 ['set_capt_course'] = {
                     skipIf = function(loop, procData)
+                        if loop.generatedFinalId then
+                            if not P.getSetIlsGeneratedSnapshot(loop) then return false end
+                            return not P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop))
+                        end
                         return not shouldManageSetIlsCourseSelectors(loop)
                     end,
                     check = function(loop, procData)
                         local pilotcoursenew = getCachedApproachCourse(loop)
                         return get(P.mcppilotcourse) == pilotcoursenew
                     end,
+                    branch = P.setIlsGeneratedResolutionBranch,
                     action = function(loop, procData)
+                        if not shouldManageSetIlsCourseSelectors(loop) then return end
                         local pilotcoursenew = getCachedApproachCourse(loop)
-                        set(P.mcppilotcourse, pilotcoursenew)
+                        if pilotcoursenew ~= nil then set(P.mcppilotcourse, pilotcoursenew) end
                     end,
                     advice = function(loop, procData)
+                        if not shouldManageSetIlsCourseSelectors(loop) then return false end
                         local pilotcoursenew = getCachedApproachCourse(loop)
+                        if pilotcoursenew == nil then return false end
                         return "Set Captain Course " .. helpers.addspaces(helpers.padNumberWithZerosStrict(pilotcoursenew, 3))
                     end,
                     confirm = function(loop, procData)
+                        if not shouldManageSetIlsCourseSelectors(loop) then return false end
                         local pilotcoursenew = getCachedApproachCourse(loop)
+                        if pilotcoursenew == nil then return false end
                         return "Captain Course checked and " .. helpers.addspaces(helpers.padNumberWithZerosStrict(pilotcoursenew, 3))
                     end,
                     nextStep = 'set_fo_course'
                 },
                 ['set_fo_course'] = {
                     skipIf = function(loop, procData)
+                        if loop.generatedFinalId and not P.getSetIlsGeneratedSnapshot(loop) then return false end
                         local navdata = getSetIlsNavdata(loop)
                         if not navdata then return true end
                         if not shouldManageSetIlsCourseSelectors(loop) then return true end
+                        if navdata.isScatI then return true end
                         local navType = navdata[def.DESTNAVTYPE]
                         if navType == def.NAVTYPEGLS then return false end
                         if navType == def.NAVTYPERNAV then return true end
@@ -6660,16 +7336,21 @@ function M.fillProcedureTable()
                         return true
                     end,
                     check = function(loop, procData)
-                        return get(P.mcpcopilotcourse) == get(P.mcppilotcourse)
+                        local copilotcoursenew = getCachedApproachCourse(loop)
+                        return get(P.mcpcopilotcourse) == copilotcoursenew
                     end,
+                    branch = P.setIlsGeneratedResolutionBranch,
                     action = function(loop, procData)
-                        set(P.mcpcopilotcourse, get(P.mcppilotcourse))
+                        local copilotcoursenew = getCachedApproachCourse(loop)
+                        set(P.mcpcopilotcourse, copilotcoursenew)
                     end,
                     advice = function(loop, procData)
-                        return "Set Copilot Course " .. helpers.addspaces(helpers.padNumberWithZerosStrict(get(P.mcppilotcourse), 3))
+                        local copilotcoursenew = getCachedApproachCourse(loop)
+                        return "Set Copilot Course " .. helpers.addspaces(helpers.padNumberWithZerosStrict(copilotcoursenew, 3))
                     end,
                     confirm = function(loop, procData)
-                        return "Copilot Course checked and " .. helpers.addspaces(helpers.padNumberWithZerosStrict(get(P.mcppilotcourse), 3))
+                        local copilotcoursenew = getCachedApproachCourse(loop)
+                        return "Copilot Course checked and " .. helpers.addspaces(helpers.padNumberWithZerosStrict(copilotcoursenew, 3))
                     end,
                     nextStep = nil 
                 }
@@ -6683,9 +7364,12 @@ function M.fillProcedureTable()
             set = false, 
             loop = 3, 
             prerequisite = nil, 
-            allowedState = nil, 
+            allowedState = def.AIRONLY,
             requiredFlightstate = { def.FLIGHTSTATECRUISE, def.FLIGHTSTATEAPPROACH, def.FLIGHTSTATEINITIALCLIMB }, 
             skipCondition = nil,
+            transitionConditions = {
+                { condition = function() return P.isArrivalBelow2500Gate() end, silent = true }
+            },
             repeatable = true, 
             startStep = 'view_fms',
             steps = {
@@ -6696,58 +7380,18 @@ function M.fillProcedureTable()
                 },
                 ['calculate_vref'] = {
                     action = function(loop, procData)
-                        local customCalcOn = (P.configvalues[def.CONFIGCUSTOMAPPROACHCALC] == def.ON)
-                        if customCalcOn then
-                            local baseFlaps = get(P.appflaps)
-                            if not baseFlaps or baseFlaps <= 0 then baseFlaps = 30 end
-                            local baseVref = get(P.vref)
-                            local ziboVref = nil
-                            local variant = get(P.b737variant)
-                            local landingGwFmc = get(P.fmclandinggw)
-                            local landingGwKg = get(P.totalweightkgs)
-                            local fmcUnits = get(P.fuelunit) or 0
-                            if landingGwFmc and landingGwFmc > 0 then
-                                if fmcUnits == def.LBS or fmcUnits == 0 then
-                                    landingGwKg = landingGwFmc * 1000 * def.LBSTOKG
-                                else
-                                    landingGwKg = landingGwFmc * 1000
-                                end
-                            end
-                            if P.zibocalctable then
-                                ziboVref = helpers.getZiboVref(
-                                    P.zibocalctable,
-                                    variant,
-                                    baseFlaps,
-                                    landingGwKg
-                                )
-                            end
-                            local vrefInput = ziboVref or baseVref
-                            local appflapscalc, appvrefcalc = helpers.calcappflapsvref(
-                                get(P.totalweightkgs),
-                                getDestinationRunwayLengthM(),
-                                getDestinationRunwayHeadingMag(),
-                                vrefInput,
-                                P.desmetar,
-                                baseFlaps
-                            )
-                            loop.appflapscalc = appflapscalc
-                            loop.appvrefcalc = appvrefcalc
-                            loop.appflapscalcstring = tostring(appflapscalc)
-                            loop.appvrefcalcstring = tostring(appvrefcalc)
-                        else
-                            local fallbackFlaps = get(P.appflaps)
-                            if not fallbackFlaps or fallbackFlaps <= 0 then
-                                fallbackFlaps = 30
-                            end
-                            local fallbackVref = get(P.vref)
-                            if not fallbackVref or fallbackVref <= 0 then
-                                fallbackVref = get(P.vref30)
-                            end
-                            loop.appflapscalc = fallbackFlaps
-                            loop.appvrefcalc = fallbackVref
-                            loop.appflapscalcstring = helpers.padNumberWithZerosStrict(math.floor(fallbackFlaps + 0.5), 2)
-                            loop.appvrefcalcstring = tostring(math.floor(fallbackVref + 0.5))
+                        local fallbackFlaps = get(P.appflaps)
+                        if not fallbackFlaps or fallbackFlaps <= 0 then
+                            fallbackFlaps = 30
                         end
+                        local fallbackVref = get(P.vref)
+                        if not fallbackVref or fallbackVref <= 0 then
+                            fallbackVref = get(P.vref30)
+                        end
+                        loop.appflapscalc = fallbackFlaps
+                        loop.appvrefcalc = fallbackVref
+                        loop.appflapscalcstring = helpers.padNumberWithZerosStrict(math.floor(fallbackFlaps + 0.5), 2)
+                        loop.appvrefcalcstring = tostring(math.floor(fallbackVref + 0.5))
                     end,
                     runActionInAdviceMode = true, 
                     nextStep = 'branch_fmc_vref'
@@ -6844,20 +7488,21 @@ function M.fillProcedureTable()
                 },
                 ['voice_vref_advice'] = {
                     skipIf = function() return P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON end,
-                    check = function(loop)
-                        local current = tonumber(get(P.vref)) or 0
-                        return current > 0
+                    check = function()
+                        local currentFlaps = tonumber(get(P.appflaps)) or 0
+                        local currentVref = tonumber(get(P.vref)) or 0
+                        return currentFlaps > 0 and currentVref > 0
                     end,
-                    advice = function(loop)
-                        local flaps = tostring(loop.appflapscalcstring or get(P.appflaps) or "")
-                        local vref = tostring(loop.appvrefcalcstring or get(P.vref) or "")
-                        return "Set V REF flaps " .. flaps .. " " .. vref
+                    advice = function()
+                        return "Set landing flaps and V REF"
                     end,
-                    confirm = function(loop)
-                        local current = tonumber(get(P.vref)) or 0
-                        if current > 0 then
-                            local currentString = helpers.padNumberWithZerosStrict(math.floor(current + 0.5), 3)
-                            return "V REF flaps " .. tostring(loop.appflapscalcstring or "") .. " checked and " .. tostring(currentString)
+                    confirm = function()
+                        local currentFlaps = tonumber(get(P.appflaps)) or 0
+                        local currentVref = tonumber(get(P.vref)) or 0
+                        if currentFlaps > 0 and currentVref > 0 then
+                            local flapsString = tostring(math.floor(currentFlaps + 0.5))
+                            local vrefString = helpers.padNumberWithZerosStrict(math.floor(currentVref + 0.5), 3)
+                            return "Landing flaps " .. flapsString .. " V REF " .. vrefString .. " checked"
                         end
                         return false
                     end,
@@ -6903,9 +7548,12 @@ function M.fillProcedureTable()
             set = false,
             loop = 3,
             prerequisite = nil,
-            allowedState = nil,
+            allowedState = def.AIRONLY,
             requiredFlightstate = { def.FLIGHTSTATECRUISE, def.FLIGHTSTATEAPPROACH, def.FLIGHTSTATEINITIALCLIMB },
             skipCondition = nil,
+            transitionConditions = {
+                { condition = function() return P.isArrivalBelow2500Gate() end, silent = true }
+            },
             repeatable = true,
             startStep = 'view_fms',
             steps = {
@@ -6916,22 +7564,19 @@ function M.fillProcedureTable()
                 },
                 ['calculate_windcorr'] = {
                     action = function(loop, procData)
-                        local customCalcOn = (P.configvalues[def.CONFIGCUSTOMAPPROACHCALC] == def.ON)
                         loop.appwindcorr = nil
                         loop.appwindcorrstring = nil
-                        if not customCalcOn then
-                            local windcorr = helpers.calculateApproachWindCorrection(getDestinationRunwayHeadingMag(), P.desmetar)
-                            if windcorr ~= nil then
-                                if windcorr <= 0 then
-                                    loop.appwindcorr = nil
-                                    loop.appwindcorrstring = nil
-                                else
-                                    if windcorr < 5 then
-                                        windcorr = 5
-                                    end
-                                    loop.appwindcorr = windcorr
-                                    loop.appwindcorrstring = helpers.padNumberWithZerosStrict(math.floor(windcorr + 0.5), 2)
+                        local windcorr = helpers.calculateApproachWindCorrection(getDestinationRunwayHeadingMag(), P.desmetar)
+                        if windcorr ~= nil then
+                            if windcorr <= 0 then
+                                loop.appwindcorr = nil
+                                loop.appwindcorrstring = nil
+                            else
+                                if windcorr < 5 then
+                                    windcorr = 5
                                 end
+                                loop.appwindcorr = windcorr
+                                loop.appwindcorrstring = helpers.padNumberWithZerosStrict(math.floor(windcorr + 0.5), 2)
                             end
                         end
                     end,
@@ -7116,38 +7761,26 @@ function M.fillProcedureTable()
             set = false,
             loop = 3,
             prerequisite = nil,
-            allowedState = nil,
+            allowedState = def.AIRONLY,
             requiredFlightstate = { def.FLIGHTSTATECRUISE, def.FLIGHTSTATEAPPROACH, def.FLIGHTSTATEINITIALCLIMB },
             skipCondition = nil,
+            transitionConditions = {
+                { condition = function() return P.isArrivalBelow2500Gate() end, silent = true }
+            },
             repeatable = true,
             startStep = 'set_autobrake',
             steps = {
                 ['set_autobrake'] = {
                     check = function()
                         local current = get(P.autobrakepos)
-                        if P.configvalues[def.CONFIGCUSTOMAPPROACHCALC] ~= def.ON then
-                            return current > def.AUTOBRAKEOFF
-                        end
-                        if current > def.AUTOBRAKEOFF then return true end
-                        local autobrake = helpers.calcautobrake(get(P.vref), get(P.totalweightkgs), getDestinationRunwayLengthM(), P.desmetar, true)
-                        return current == autobrake
+                        return current > def.AUTOBRAKEOFF
                     end,
                     advice = function()
                         if get(P.autobrakepos) > def.AUTOBRAKEOFF then return false end
-                        if P.configvalues[def.CONFIGCUSTOMAPPROACHCALC] ~= def.ON then
-                            return "Set Auto Brake"
-                        end
-                        local autobrake = helpers.calcautobrake(get(P.vref), get(P.totalweightkgs), getDestinationRunwayLengthM(), P.desmetar, true)
-                        if (autobrake < def.AUTOBRAKEMAX) then return "Set Auto Brake " .. tostring(autobrake - 1)
-                        else return "Set Auto Brake Maximum" end
+                        return "Set Auto Brake"
                     end,
                     action = function()
-                        if get(P.autobrakepos) > def.AUTOBRAKEOFF then return end
-                        if P.configvalues[def.CONFIGCUSTOMAPPROACHCALC] ~= def.ON then
-                            return
-                        end
-                        local autobrake = helpers.calcautobrake(get(P.vref), get(P.totalweightkgs), getDestinationRunwayLengthM(), P.desmetar, true)
-                        P.setautobrake(autobrake)
+                        return
                     end,
                     confirm = function()
                         local current = get(P.autobrakepos)
@@ -7156,6 +7789,95 @@ function M.fillProcedureTable()
                         end
                         if (current < def.AUTOBRAKEMAX) then return "Auto Brake checked " .. tostring(current - 1)
                         else return "Auto Brake checked Maximum" end
+                    end,
+                    nextStep = nil
+                }
+            }
+        },
+        [def.DEPARTURENAVPROCEDURE] = {
+            number = 28,
+            name = "Departure NAV Setup",
+            cycable = false,
+            speakname = false,
+            set = false,
+            loop = 3,
+            prerequisite = function()
+                if P.configvalues[def.CONFIGDEPARTURENAVSETUP] ~= def.ON then
+                    return false
+                end
+                local parentLock = P.loopStateTables and P.loopStateTables[1]
+                    and P.loopStateTables[1].lock or def.NOPROCEDURE
+                local beforeTaxiComplete = P.proceduretable[def.BEFORETAXIPROCEDURE]
+                    and P.proceduretable[def.BEFORETAXIPROCEDURE].set
+                return parentLock == def.COCKPITINITPROCEDURE
+                    or parentLock == def.BEFORETAXIPROCEDURE
+                    or beforeTaxiComplete
+            end,
+            allowedState = def.GROUNDONLY,
+            requiredFlightstate = def.FLIGHTSTATEPREFLIGHT,
+            skipCondition = nil,
+            repeatable = true,
+            stateNeutral = true,
+            startStep = 'view_pedestal',
+            steps = {
+                ['view_pedestal'] = {
+                    view = function() return P.configvalues[def.CONFIGVIEWPEDESTAL] end,
+                    nextStep = 'set_captain_vor'
+                },
+                ['set_captain_vor'] = {
+                    check = function(loop)
+                        return P.departureNavTuneMatches(P.getDepartureNavLoopPlan(loop))
+                    end,
+                    action = function(loop)
+                        P.applyDepartureNavTune(P.getDepartureNavLoopPlan(loop))
+                    end,
+                    advice = function(loop)
+                        return P.departureNavTuneText(P.getDepartureNavLoopPlan(loop), false)
+                    end,
+                    confirm = function(loop)
+                        return P.departureNavTuneText(P.getDepartureNavLoopPlan(loop), true)
+                    end,
+                    nextStep = 'set_captain_course'
+                },
+                ['set_captain_course'] = {
+                    check = function(loop)
+                        return P.departureNavCourseMatches(P.getDepartureNavLoopPlan(loop))
+                    end,
+                    action = function(loop)
+                        P.applyDepartureNavCourse(P.getDepartureNavLoopPlan(loop))
+                    end,
+                    advice = function(loop)
+                        return P.departureNavCourseText(P.getDepartureNavLoopPlan(loop), false)
+                    end,
+                    confirm = function(loop)
+                        return P.departureNavCourseText(P.getDepartureNavLoopPlan(loop), true)
+                    end,
+                    nextStep = 'view_main_panel'
+                },
+                ['view_main_panel'] = {
+                    view = function() return P.configvalues[def.CONFIGVIEWMAINPANEL] end,
+                    nextStep = 'set_captain_efis_vor1'
+                },
+                ['set_captain_efis_vor1'] = {
+                    skipIf = function(loop)
+                        local plan = P.getDepartureNavLoopPlan(loop)
+                        return not (plan and plan.captain) or not P.departureNavTuneMatches(plan)
+                            or P.getEfisVorSelectorPosition("capt", 1) == nil
+                    end,
+                    check = function() return P.isEfisVorSelected("capt", 1) end,
+                    action = function(loop)
+                        local plan = P.getDepartureNavLoopPlan(loop)
+                        if plan and plan.captain and P.departureNavTuneMatches(plan) then
+                            P.selectEfisVor("capt", 1)
+                        end
+                    end,
+                    advice = "Set Captain E F I S V O R one",
+                    confirm = "Captain E F I S V O R one checked",
+                    nextStep = 'record_departure_nav_completion'
+                },
+                ['record_departure_nav_completion'] = {
+                    action = function(loop)
+                        P.completeDepartureNavEvaluation(loop.departureNavSignature)
                     end,
                     nextStep = nil
                 }
@@ -7173,7 +7895,9 @@ function M.fillProcedureTable()
                     return true
                 end
                 if P.loopStateTables and P.loopStateTables[1] then
-                    return P.loopStateTables[1].lock == def.COCKPITINITPROCEDURE
+                    local parentLock = P.loopStateTables[1].lock
+                    return parentLock == def.COCKPITINITPROCEDURE
+                        or parentLock == def.BEFORETAXIPROCEDURE
                 end
                 return false
             end,
@@ -7190,38 +7914,13 @@ function M.fillProcedureTable()
                 },
                 ['calculate_flaps'] = {
                     action = function(loop, procData)
-                        local useCustomCalc = (P.configvalues[def.CONFIGCUSTOMAPPROACHCALC] == def.ON)
-                        local computedFlaps = nil
-                        if useCustomCalc then
-                            computedFlaps = helpers.determineTakeoffFlapsSetting(
-                                get(P.totalweightkgs),
-                                getDepartureRunwayLengthM(),
-                                getDepartureRunwayHeadingMag(),
-                                getDepartureAirportElevationM(),
-                                P.depmetar,
-                                get(P.toflaps) or get(P.toflapsset)
-                            )
-                        end
                         local existingFlaps = get(P.toflaps)
                         if existingFlaps and existingFlaps > 0 then
-                            if useCustomCalc and computedFlaps then
-                                loop.toflapscalc = computedFlaps
-                                loop.flapsPreSet = false
-                            else
-                                loop.toflapscalc = existingFlaps
-                                loop.flapsPreSet = true
-                            end
+                            loop.toflapscalc = existingFlaps
                         else
-                            local candidate = computedFlaps
-                            if not candidate or candidate <= 0 then
-                                candidate = get(P.toflapsset)
-                            end
-                            if not candidate or candidate <= 0 then
-                                candidate = 5
-                            end
-                            loop.toflapscalc = candidate
-                            loop.flapsPreSet = not useCustomCalc
+                            loop.toflapscalc = 5
                         end
+                        loop.flapsPreSet = true
                         loop.toflapscalcstring = tostring(loop.toflapscalc)
 
                         local tabletCg = helpers.formatcgvalue(get(P.tabcg))

@@ -1401,7 +1401,43 @@ local function find_nearest_runway_node(data, east, north)
     return best_id
 end
 
-local function find_holdshort_node_near(data, runway_lat, runway_lon)
+local function find_holdshort_node_near(data, runway_lat, runway_lon, aircraft, profile, max_distance)
+    if data and data.nodes and data.runway_nodes and aircraft and profile
+        and aircraft.east ~= nil and aircraft.north ~= nil then
+        local adj = data.adjacency_any or data.adjacency or {}
+        local length = tonumber(profile.length) or 0
+        local corridor = runway_corridor_half_width(profile) + 10
+        local gate = tonumber(max_distance) or C.depThresholdGateMeters
+        local gate2 = gate * gate
+        local best_id = nil
+        local best_d2 = nil
+
+        for rwy_id, _ in pairs(data.runway_nodes) do
+            local rwy_node = data.nodes[rwy_id]
+            if rwy_node and rwy_node.east ~= nil and rwy_node.north ~= nil then
+                local along, perp = compute_along_perp(profile, rwy_node)
+                if along and perp and along >= -30 and along <= (length + 30) and perp <= corridor then
+                    for _, edge in ipairs(adj[rwy_id] or {}) do
+                        local nid = edge.to
+                        local node = nid and not data.runway_nodes[nid] and data.nodes[nid] or nil
+                        if node and node.east ~= nil and node.north ~= nil and not node.is_temp then
+                            local dx = aircraft.east - node.east
+                            local dy = aircraft.north - node.north
+                            local d2 = dx * dx + dy * dy
+                            if d2 <= gate2 and ((not best_d2) or d2 < best_d2) then
+                                best_id = nid
+                                best_d2 = d2
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if best_id then
+            return best_id, math.sqrt(best_d2)
+        end
+    end
+
     if not data or not is_valid_latlon(runway_lat, runway_lon) then
         return nil
     end
@@ -5507,6 +5543,23 @@ U = {
     find_holdshort_node_near = find_holdshort_node_near,
     build_runway_backtrack_segments = build_runway_backtrack_segments,
     compute_along_perp = compute_along_perp,
+    compute_dep_threshold_state = compute_dep_threshold_state,
+    is_meaningful_departure_intersection = function(profile, aircraft, entryDistance, entryGate)
+        local along, perp = compute_along_perp(profile, aircraft)
+        local length = tonumber(profile and profile.length) or 0
+        local distance = tonumber(entryDistance)
+        local gate = tonumber(entryGate) or 0
+        if not along or not perp or length <= 0 or not distance or gate <= 0 then
+            return false
+        end
+        local minAlong = math.max(
+            tonumber(C.autoUnicomIntersectionMinMeters) or 150,
+            length * (tonumber(C.autoUnicomIntersectionMinRunwayFraction) or 0.05)
+        )
+        return along >= minAlong and along <= (length + 20)
+            and perp <= (runway_corridor_half_width(profile) + 3)
+            and distance <= gate
+    end,
     select_runway_exit_node = select_runway_exit_node,
     copy_opts = copy_opts,
     route_with_waypoints = route_with_waypoints,
@@ -5579,7 +5632,7 @@ U = {
     choose_departure_start_ramp = choose_departure_start_ramp,
     choose_active_arrival_retarget_ramp = choose_active_arrival_retarget_ramp,
     is_voice_enabled = is_voice_enabled,
-    is_raas_duplicate_voice_suppressed = function(comp, info)
+    is_raas_duplicate_voice_suppressed = function(comp, info, readOnly)
         if not comp or not info then
             return false
         end
@@ -5595,7 +5648,7 @@ U = {
             return false
         end
         local key = tostring(action) .. "|" .. tostring(info.display or info.label or info.text or "")
-        if comp._lastRaasSuppressedVoiceKey ~= key then
+        if not readOnly and comp._lastRaasSuppressedVoiceKey ~= key then
             comp._lastRaasSuppressedVoiceKey = key
             if helpers and helpers.logDebugTS then
                 helpers.logDebugTS("TaxiGuide: RAAS duplicate voice suppressed " .. tostring(info.text or ""))
@@ -5638,12 +5691,11 @@ do
         end
     end
     if not U.speak_guidance_text then
-        U.speak_guidance_text = function(_, text)
-            if helpers and helpers.speak then
-                helpers.speak(text, 20, "taxi:guidance", 2)
-            end
-        end
+        U.speak_guidance_text = noop
     end
+    U.queue_gate_speech = U.queue_gate_speech or noop
+    U.queue_threshold_speech = U.queue_threshold_speech or noop
+    U.queue_before_taxi_warning = U.queue_before_taxi_warning or noop
     if not U.build_visual_label then
         U.build_visual_label = function(_, display)
             return display or ""
@@ -6005,7 +6057,7 @@ U.maybe_dep_threshold_voice_callouts = function(comp, state, allow_voice)
     for i, threshold in ipairs(thresholds) do
         if dist <= threshold and stage < i then
             comp._depTerminalSequenceLock = true
-            speak_guidance_text(comp, "Threshold ahead in " .. tostring(threshold) .. " meters")
+            U.queue_threshold_speech(comp, "Threshold ahead in " .. tostring(threshold) .. " meters", i)
             comp._depThresholdCalloutStage = i
         end
     end
@@ -6056,9 +6108,7 @@ local function maybe_warn_before_taxi_not_started(comp, now, mode, on_ground, in
             )
         )
     end
-    if comp._helpers and comp._helpers.speak then
-        comp._helpers.speak("Warning, before taxi procedure not started", 50, "taxi:before_taxi_missing", 2)
-    end
+    U.queue_before_taxi_warning(comp)
 end
 
 -- Guardrail: this function sits near the SASL upvalue ceiling. Prefer U.* wrappers
@@ -13289,6 +13339,29 @@ local function newComponentImpl(ctx, def, settings, helpers, C, U)
         return updateTaxiState(self, map)
     end
 
+    function comp:resetForNewFlight()
+        self.mode = 0
+        self.autoMode = 0
+        self.modeOverride = false
+        self._lastMode = nil
+        self._lastUpdate = nil
+        self._route = nil
+        self._routeContext = nil
+        self._aircraftPoint = nil
+        self._lastArrivalIcao = nil
+        self._pushbackStartedEver = false
+        self._pushbackActive = false
+        self._pushbackCompleted = false
+        self._pushbackPlanSeen = false
+        self._guidancePushbackReleased = nil
+        self._pushbackReleaseAnchor = nil
+        self._pushbackReanchorPending = nil
+        self._pushbackReanchorDone = nil
+        self._pushbackReanchorTime = nil
+        clear_pushback_join_hold(self)
+        log_taxi("TaxiRoute: new flight reset to DEP mode")
+    end
+
     function comp:getRunwayCrossingAutoUnicomState(phase)
         local result = {
             valid = false,
@@ -13481,11 +13554,22 @@ local function newComponentImpl(ctx, def, settings, helpers, C, U)
         return result
     end
 
+    function comp:getAutoUnicomRunwayWidth(icao, runway)
+        if self._lastIcao ~= icao or not self._data then return nil end
+        local name = U.normalize_runway_name(runway or "")
+        for _, record in ipairs(self._data.runways or {}) do
+            if name == U.normalize_runway_name(record.rwy1 or "")
+                or name == U.normalize_runway_name(record.rwy2 or "") then
+                local width = tonumber(record.width)
+                if width and width > 0 then return width end
+            end
+        end
+        return nil
+    end
+
     function comp:getDepartureAutoUnicomState()
         local result = { valid = false }
-        local route = comp._route
-        local data = route and route.data or nil
-        local path = route and route.path or nil
+        local data = comp._data
         local aircraft = comp._aircraftPoint
         if comp.mode ~= 0 then
             return result
@@ -13511,40 +13595,59 @@ local function newComponentImpl(ctx, def, settings, helpers, C, U)
         result.backtrack = onRunwaySurface and forward
             and headingDiff ~= nil and headingDiff >= reverseHeading
 
-        local routeValid = not comp._routeErr and data and data.nodes
-            and path and #path >= 2 and aircraft
-            and aircraft.east ~= nil and aircraft.north ~= nil
-        if not runwayGeometryValid and not routeValid then
+        if not runwayGeometryValid then
             return result
         end
         result.valid = true
-        if not routeValid then
+        if not data or not data.nodes or not aircraft
+            or aircraft.east == nil or aircraft.north == nil then
             return result
         end
 
         local onRunwayAligned = yalref.aircraftonrwy
             and yalref.aircraftonrwy(comp._def.DEPARTURE, 40, headingLimit)
             or false
+        local holdGate = math.max(35, tonumber(comp._C.autoUnicomHoldShortGateMeters) or 90)
+        local holdId, holdDistance = U.find_holdshort_node_near(
+            data,
+            nil,
+            nil,
+            aircraft,
+            comp._depProfile,
+            holdGate
+        )
         local entryId = comp._selectedDepEntryId
-        local intersection = entryId and comp._depEntryLabels and comp._depEntryLabels[entryId] or ""
-        if intersection == "" and entryId and find_runway_entry_label then
-            intersection = find_runway_entry_label(data, entryId) or ""
+        if not holdId then
+            holdId = entryId
+            if not holdId or not data.nodes[holdId] then
+                holdId = comp._depHoldshortNodeId
+            end
+            local holdNode = holdId and data.nodes[holdId] or nil
+            if holdNode and holdNode.east ~= nil and holdNode.north ~= nil then
+                local dx = aircraft.east - holdNode.east
+                local dy = aircraft.north - holdNode.north
+                holdDistance = math.sqrt(dx * dx + dy * dy)
+            end
+        end
+
+        local intersection = holdId and comp._depEntryLabels and comp._depEntryLabels[holdId] or ""
+        if intersection == "" and holdId and find_runway_entry_label then
+            intersection = find_runway_entry_label(data, holdId) or ""
         end
         intersection = tostring(intersection or "")
         if intersection == "RAMP" or is_runway_label(intersection) then
             intersection = ""
         end
         result.departure_intersection = intersection ~= "" and intersection or nil
-
-        local holdId = comp._depHoldshortNodeId or entryId
-        local holdNode = holdId and data.nodes[holdId] or nil
-        local holdDistance = nil
-        if holdNode and holdNode.east ~= nil and holdNode.north ~= nil then
-            local dx = aircraft.east - holdNode.east
-            local dy = aircraft.north - holdNode.north
-            holdDistance = math.sqrt(dx * dx + dy * dy)
-        end
-        local holdGate = math.max(35, tonumber(comp._C.depThresholdGateMeters) or 45)
+        result.lineup_intersection = onRunwayAligned and intersection ~= ""
+            and U.is_meaningful_departure_intersection(
+                comp._depProfile,
+                aircraft,
+                holdDistance,
+                holdGate
+            ) and intersection or nil
+        result.hold_short_node_id = holdId
+        result.hold_short_distance_m = holdDistance
         result.hold_short = not onRunwaySurface
             and holdDistance ~= nil and holdDistance <= holdGate
             and groundSpeed <= 1
@@ -13565,8 +13668,12 @@ local function newComponentImpl(ctx, def, settings, helpers, C, U)
 
         local headingLimit = tonumber(comp._C.depThresholdHeadingLimit) or 25
         local reverseHeading = 180 - headingLimit
+        local retainedRunway = yalref.getAutoUnicomArrivalRunwayRefdata
+            and yalref.getAutoUnicomArrivalRunwayRefdata() or nil
+        if yalref.getAutoUnicomArrivalRunwayRefdata and not retainedRunway then return result end
         local runwayGeometry = yalref.getAircraftRunwayGeometry
-            and yalref.getAircraftRunwayGeometry(comp._def.ARRIVAL, 40, headingLimit)
+            and yalref.getAircraftRunwayGeometry(comp._def.ARRIVAL, 40, headingLimit,
+                retainedRunway)
             or nil
         if type(runwayGeometry) ~= "table" or runwayGeometry.valid ~= true then
             return result

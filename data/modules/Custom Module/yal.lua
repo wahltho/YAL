@@ -6,6 +6,13 @@ require("settings")
 local PD = require("proceduredata")
 local VR = require("voicereadback")
 local refdata = require("refdata")
+local autoUnicomCore = require("auto_unicom_core")
+P.antiIceLogic = require("anti_ice")
+P.pauseTodGuard = require("pause_tod_guard")
+P.departureNavResolver = require("departure_nav")
+P.routeWarningGuard = require("route_warning_guard")
+P.descentStateGuard = require("descent_state_guard")
+P.takeoffReadinessGuard = require("takeoff_readiness_guard")
 
 local AUTO_UNICOM_CLIMB_LEVELS_FT = { 10000, 20000, 30000, 40000 }
 local AUTO_UNICOM_DESCENT_LEVELS_FT = { 40000, 30000, 20000, 10000 }
@@ -64,11 +71,28 @@ function P.getAutoUnicomFlightPlanContext()
 end
 
 function P.getAutoUnicomNearestParkingPayload(maxDistanceMeters)
-    if not helpers.getNearestRamp or not P.aircraftlatpos or not P.aircraftlonpos then return nil end
     local state = P.autoUnicomRuntime
     local airport = P.nearesticao and helpers.extractprimaryicao(get(P.nearesticao) or "") or ""
     if not helpers.isvalidicao(airport) then airport = state and state.arrivalIcao or "" end
     if not helpers.isvalidicao(airport) then return nil end
+
+    maxDistanceMeters = tonumber(maxDistanceMeters) or 35
+    if P.autogatenearest and P.autogatenearestname then
+        local distanceNm = tonumber(get(P.autogatenearest))
+        local name = helpers.forceCleanString(tostring(get(P.autogatenearestname) or ""))
+        if distanceNm and distanceNm >= 0 and distanceNm * 1852 <= maxDistanceMeters and name ~= "" then
+            return {
+                arrival_parking_found = true,
+                arrival_parking_type = P.autogategpu and tonumber(get(P.autogategpu)) == def.ON and "gate" or "misc",
+                arrival_parking_name = name,
+                arrival_parking_distance_m = distanceNm * 1852,
+                arrival_parking_airport_icao = airport,
+                arrival_parking_source = "zibo"
+            }
+        end
+    end
+
+    if not helpers.getNearestRamp or not P.aircraftlatpos or not P.aircraftlonpos then return nil end
 
     local lat = tonumber(get(P.aircraftlatpos))
     local lon = tonumber(get(P.aircraftlonpos))
@@ -79,7 +103,6 @@ function P.getAutoUnicomNearestParkingPayload(maxDistanceMeters)
 
     local ok, ramp, distanceSquared = pcall(helpers.getNearestRamp, airport, lat, lon)
     distanceSquared = tonumber(distanceSquared)
-    maxDistanceMeters = tonumber(maxDistanceMeters) or 35
     if not ok or not ramp or not distanceSquared or distanceSquared < 0
         or distanceSquared > maxDistanceMeters * maxDistanceMeters then
         return nil
@@ -89,7 +112,8 @@ function P.getAutoUnicomNearestParkingPayload(maxDistanceMeters)
         arrival_parking_type = tostring(ramp.ramp_type or ""):lower(),
         arrival_parking_name = tostring(ramp.name or ""),
         arrival_parking_distance_m = math.sqrt(distanceSquared),
-        arrival_parking_airport_icao = airport
+        arrival_parking_airport_icao = airport,
+        arrival_parking_source = "local"
     }
 end
 
@@ -210,8 +234,8 @@ function P.updateAutoUnicomDepartureLineup(taxiState)
 
     if not linedUp then return end
     local payload = nil
-    if taxiState and taxiState.departure_intersection then
-        payload = { departure_intersection = taxiState.departure_intersection }
+    if taxiState and taxiState.lineup_intersection then
+        payload = { departure_intersection = taxiState.lineup_intersection }
     end
     autoUnicomEventOnce("departure.lining_up", "departure.lining_up", payload)
 end
@@ -370,6 +394,26 @@ function P.updateGearProtectionFast()
     P.gearProtectionLastOnGround = onGround
 end
 
+function P.pauseTodGuardEnabled()
+    return P.configvalues
+        and (tonumber(P.configvalues[def.CONFIGTODPAUSEGUARD] or 0) == def.ON)
+end
+
+function P.clearPauseTodGuardState()
+    P.pauseTodGuardProtected = false
+    P.pauseTodGuardMcpAlt = nil
+    P.pauseTodGuardPausedAt = nil
+    P.pauseTodGuardConfirmUntil = nil
+    P.pauseTodGuardReleasePendingUntil = nil
+    P.pauseTodGuardRepauseRequested = false
+    P.pauseTodGuardRepauseCount = 0
+    P.pauseTodQuitDeadline = nil
+    P.pauseTodSaveState = nil
+    P.pauseTodSaveSlot = nil
+    P.pauseTodSaveRequestedAt = nil
+    P.pauseTodQuitRequested = false
+end
+
 local function clearTrimAdvicePopupState()
     P.trimAdvicePopupState = nil
 end
@@ -524,7 +568,6 @@ local function maybeQueueTakeoffN140Callout()
     end
     P.commandtableentry(def.TEXT, TAKEOFF_N1_40_MESSAGE)
     P._takeoffN140CalloutLatched = true
-    P.publishAutoUnicomTakeoffEvent()
 end
 
 local function clearTrimTargetLatch()
@@ -664,10 +707,10 @@ function P.isautosaveblockedbycrash()
     return false
 end
 
-local function getAutoSaveSlot()
+function P.getAutoSaveRange()
     local raw = P.configvalues and P.configvalues[def.CONFIGSAVENUMBER] or nil
     if raw == 0 or raw == "0" then
-        return 1
+        return 1, 1
     end
     local start = 1
     local finish = 1
@@ -699,6 +742,11 @@ local function getAutoSaveSlot()
     if start > finish then
         start, finish = finish, start
     end
+    return start, finish
+end
+
+function P.peekAutoSaveSlot()
+    local start, finish = P.getAutoSaveRange()
     local range_key = tostring(start) .. "-" .. tostring(finish)
     local last_slot = P.configvalues and tonumber(P.configvalues[def.CONFIGSAVELAST]) or nil
     if last_slot and (last_slot < start or last_slot > finish) then
@@ -718,7 +766,15 @@ local function getAutoSaveSlot()
     elseif not P._autosaveSlotCurrent or P._autosaveSlotCurrent < start or P._autosaveSlotCurrent > finish then
         P._autosaveSlotCurrent = last_slot or start
     end
-    local slot = P._autosaveSlotCurrent or start
+    return P._autosaveSlotCurrent or start
+end
+
+function P.commitAutoSaveSlot(slot)
+    local start, finish = P.getAutoSaveRange()
+    slot = tonumber(slot)
+    if not slot or slot < start or slot > finish then
+        return false
+    end
     if start ~= finish then
         local next_slot = slot + 1
         if next_slot > finish then
@@ -737,7 +793,347 @@ local function getAutoSaveSlot()
             end
         end
     end
+    return true
+end
+
+function P.getAutoSaveSlot()
+    local slot = P.peekAutoSaveSlot()
+    P.commitAutoSaveSlot(slot)
     return slot
+end
+
+function P.pauseTodNativeSaveAvailable()
+    local api = P.ziboLoadSaveRuntime
+    return api
+        and api.load_save and isProperty(api.load_save)
+        and api.load_save2 and isProperty(api.load_save2)
+        and api.status and isProperty(api.status)
+        and api.slot and isProperty(api.slot)
+        and api.error_code and isProperty(api.error_code)
+end
+
+function P.readPauseTodNativeSaveSnapshot()
+    local api = P.ziboLoadSaveRuntime
+    if not P.pauseTodNativeSaveAvailable() then return nil end
+    return {
+        load_save = tonumber(get(api.load_save)),
+        load_save2 = tonumber(get(api.load_save2)),
+        status = tonumber(get(api.status)),
+        status_slot = tonumber(get(api.slot)),
+        error_code = tonumber(get(api.error_code))
+    }
+end
+
+function P.requestPauseTodSave(now)
+    if P.pauseTodSaveState or P.pauseTodQuitRequested then return end
+    if P.isautosaveblockedbycrash() then
+        P.pauseTodSaveState = "crash-skip"
+        P.pauseTodQuitRequested = true
+        helpers.logInfoTS("PauseTODQuit: aircraft crash detected; skipping save and quitting")
+        helpers.command_once("sim/operation/quit")
+        return
+    end
+
+    local slot = P.peekAutoSaveSlot()
+    local nativeSave = P.pauseTodNativeSaveAvailable()
+    P.pauseTodSaveSlot = slot
+    P.pauseTodSaveRequestedAt = now
+    helpers.command_once("laminar/B738/tab/save_flight" .. tostring(slot))
+
+    if nativeSave then
+        local snapshot = P.readPauseTodNativeSaveSnapshot()
+        local latched = snapshot and P.pauseTodGuard.isNativeSaveLatched({
+            expected_slot = slot,
+            load_save = snapshot.load_save,
+            load_save2 = snapshot.load_save2
+        })
+        if not latched then
+            P.pauseTodSaveState = "failed"
+            helpers.logInfoTS(string.format(
+                "PauseTODQuit: native save request rejected slot=%d load_save=%s load_save2=%s; quit cancelled",
+                slot,
+                tostring(snapshot and snapshot.load_save),
+                tostring(snapshot and snapshot.load_save2)
+            ))
+            return
+        end
+        P.pauseTodSaveState = "native-wait"
+        helpers.logInfoTS("PauseTODQuit: native save accepted slot=" .. tostring(slot))
+        return
+    end
+
+    P.pauseTodSaveState = "fallback-wait"
+    helpers.logInfoTS("PauseTODQuit: upstream save requested slot=" .. tostring(slot) .. "; waiting 3 seconds before quit")
+end
+
+function P.finishPauseTodQuit(slot, source)
+    if P.pauseTodQuitRequested then return end
+    P.commitAutoSaveSlot(slot)
+    P.pauseTodQuitRequested = true
+    helpers.logInfoTS("PauseTODQuit: save completed via " .. tostring(source) .. "; quitting")
+    helpers.command_once("sim/operation/quit")
+end
+
+function P.updatePauseTodSave(now)
+    if P.pauseTodSaveState == "native-wait" then
+        local snapshot = P.readPauseTodNativeSaveSnapshot()
+        if not snapshot then
+            P.pauseTodSaveState = "failed"
+            helpers.logInfoTS("PauseTODQuit: native save status became unavailable; quit cancelled")
+            return
+        end
+        local action, reason = P.pauseTodGuard.evaluateNativeSave({
+            expected_slot = P.pauseTodSaveSlot,
+            requested_at = P.pauseTodSaveRequestedAt,
+            now = now,
+            timeout_sec = 10,
+            load_save = snapshot.load_save,
+            load_save2 = snapshot.load_save2,
+            status = snapshot.status,
+            status_slot = snapshot.status_slot,
+            error_code = snapshot.error_code
+        })
+        if action == "success" then
+            P.pauseTodSaveState = "complete"
+            P.finishPauseTodQuit(P.pauseTodSaveSlot, "native status")
+        elseif action == "failed" then
+            P.pauseTodSaveState = "failed"
+            helpers.logInfoTS(string.format(
+                "PauseTODQuit: native save failed reason=%s slot=%s status=%s statusSlot=%s error=%s; quit cancelled",
+                tostring(reason),
+                tostring(P.pauseTodSaveSlot),
+                tostring(snapshot.status),
+                tostring(snapshot.status_slot),
+                tostring(snapshot.error_code)
+            ))
+        end
+    elseif P.pauseTodSaveState == "fallback-wait"
+        and (now - (tonumber(P.pauseTodSaveRequestedAt) or now)) >= 3 then
+        P.pauseTodSaveState = "complete"
+        P.finishPauseTodQuit(P.pauseTodSaveSlot, "upstream grace period")
+    end
+end
+
+function P.armPauseTodRuntime(now, todDistance, mcpAltitude, fmsPhase)
+    local timeout = P.configvalues and tonumber(P.configvalues[def.CONFIGTODPAUSEQUITTIME]) or 9999
+    P.pauseTodGuardProtected = true
+    P.pauseTodGuardMcpAlt = mcpAltitude
+    P.pauseTodGuardPausedAt = now
+    P.pauseTodGuardConfirmUntil = nil
+    P.pauseTodGuardReleasePendingUntil = nil
+    P.pauseTodGuardRepauseRequested = false
+    P.pauseTodGuardRepauseCount = 0
+    P.pauseTodQuitDeadline = timeout ~= 9999 and (now + math.max(0, timeout)) or nil
+    P.pauseTodSaveState = nil
+    P.pauseTodSaveSlot = nil
+    P.pauseTodSaveRequestedAt = nil
+    P.pauseTodQuitRequested = false
+    helpers.logInfoTS(string.format(
+        "PauseTODRuntime: armed actual pause tod=%.2f mcp=%.0f fmsPhase=%d autoQuit=%s",
+        todDistance or -1,
+        mcpAltitude or -1,
+        fmsPhase,
+        P.pauseTodQuitDeadline and tostring(timeout) .. "s" or "off"
+    ))
+end
+
+function P.setPauseTodAutoDisabled(active, mcpBaseline)
+    P.pauseTodAutoDisabled = active == true
+    local baseline = P.pauseTodAutoDisabled and tonumber(mcpBaseline) or nil
+    P.pauseTodAutoDisableMcpBaseline = baseline and baseline > 0 and baseline < math.huge and baseline or nil
+    if P.pauseTodAutoDisableMcpBaselineDr then
+        set(P.pauseTodAutoDisableMcpBaselineDr, P.pauseTodAutoDisableMcpBaseline or 0)
+    end
+    if P.pauseTodAutoDisabledDr then
+        set(P.pauseTodAutoDisabledDr, P.pauseTodAutoDisabled and 1 or 0)
+    end
+end
+
+function P.updatePauseTodAutoDisableOwnership(fmsPhase, airborne, mcpAltitude, fmcCruiseAltitude)
+    if not P.pauseTodAutoDisabled then return end
+    local action, reason = P.pauseTodGuard.autoDisableOwnershipAction({
+        owned = P.pauseTodAutoDisabled == true,
+        pause_setting_on = get(P.pausetod) == def.ON,
+        airborne = airborne,
+        flightstate = P.flightstate,
+        cruise_flightstate = def.FLIGHTSTATECRUISE,
+        fms_phase = fmsPhase,
+        cruise_fms_phase = def.FMSFLIGHTPHASE_CRUISE,
+        current_mcp_ft = mcpAltitude,
+        cruise_altitude_ft = fmcCruiseAltitude,
+        baseline_mcp_ft = P.pauseTodAutoDisableMcpBaseline
+    })
+
+    if action == "restore" then
+        set(P.pausetod, def.ON)
+        P.setPauseTodAutoDisabled(false)
+        helpers.logInfoTS(string.format(
+            "PauseTODMonitor: restored pause_td reason=%s flightstate=%s fmsPhase=%s mcp=%.0f cruise=%.0f",
+            tostring(reason),
+            tostring(P.flightstate),
+            tostring(fmsPhase),
+            mcpAltitude or -1,
+            fmcCruiseAltitude or -1
+        ))
+    elseif action == "clear" then
+        P.setPauseTodAutoDisabled(false)
+        helpers.logInfoTS("PauseTODMonitor: cleared temporary ownership; pause_td already restored")
+    end
+end
+
+function P.updatePauseTodRuntime()
+    if not P.simpaused or not P.pausetod or not P.vnavtoddist
+        or not P.airgroundsensor or not P.fmsflightphase then
+        return
+    end
+
+    local now = os.time() or 0
+    local currentPaused = (tonumber(get(P.simpaused)) or 0) == def.ON
+    local previousPaused = P.pauseTodGuardLastPaused
+    local pauseEdge = currentPaused and previousPaused ~= true
+    local releaseEdge = (not currentPaused) and previousPaused == true
+    local todDistance = tonumber(get(P.vnavtoddist))
+    local mcpAltitude = P.mcpaltitude and tonumber(get(P.mcpaltitude)) or nil
+    local fmcCruiseAltitude = P.fmccruisealt and tonumber(get(P.fmccruisealt)) or nil
+    local fmsPhase = tonumber(get(P.fmsflightphase)) or 0
+    local airborne = (get(P.airgroundsensor) == def.OFF)
+    local inCruise = fmsPhase == def.FMSFLIGHTPHASE_CRUISE
+
+    P.updatePauseTodAutoDisableOwnership(fmsPhase, airborne, mcpAltitude, fmcCruiseAltitude)
+
+    if pauseEdge then
+        if P.pauseTodGuardProtected and P.pauseTodGuardRepauseRequested then
+            P.pauseTodGuardRepauseRequested = false
+            helpers.logInfoTS(string.format(
+                "PauseTODGuard: re-pause active tod=%.2f mcp=%.0f confirmUntil=%d",
+                todDistance or -1,
+                mcpAltitude or -1,
+                tonumber(P.pauseTodGuardConfirmUntil) or 0
+            ))
+        elseif P.pauseTodGuardProtected and P.pauseTodGuardReleasePendingUntil then
+            P.pauseTodGuardReleasePendingUntil = nil
+            P.pauseTodGuardPausedAt = now
+            helpers.logInfoTS("PauseTODGuard: release grace cancelled by pause")
+        elseif not P.pauseTodGuardProtected and not P.pauseTodGuardCycleComplete then
+            local eligible = P.pauseTodGuard.isArmEligible({
+                pause_setting_on = get(P.pausetod) == def.ON,
+                airborne = airborne,
+                in_cruise = inCruise,
+                tod_distance_nm = todDistance
+            })
+            if eligible then
+                P.armPauseTodRuntime(now, todDistance, mcpAltitude, fmsPhase)
+            end
+        end
+    elseif (not currentPaused) and P.pauseTodGuardProtected
+        and (releaseEdge or P.pauseTodGuardReleasePendingUntil) then
+        local action = "accept"
+        local reason = "guard-disabled"
+        if P.pauseTodGuardEnabled() then
+            action, reason = P.pauseTodGuard.evaluateReleaseWithGrace({
+                now = now,
+                confirm_until = P.pauseTodGuardConfirmUntil,
+                grace_until = P.pauseTodGuardReleasePendingUntil,
+                pause_setting_on = get(P.pausetod) == def.ON,
+                airborne = airborne,
+                in_cruise = inCruise,
+                tod_distance_nm = todDistance,
+                baseline_mcp_ft = P.pauseTodGuardMcpAlt,
+                current_mcp_ft = mcpAltitude,
+                cruise_altitude_ft = fmcCruiseAltitude,
+                vertical_speed_fpm = P.verticalspeed and tonumber(get(P.verticalspeed)) or nil
+            })
+        end
+        local pauseDuration = math.max(0, now - (tonumber(P.pauseTodGuardPausedAt) or now))
+
+        if action == "grace" then
+            if not P.pauseTodGuardReleasePendingUntil then
+                P.pauseTodGuardReleasePendingUntil = now + P.pauseTodGuard.RELEASE_GRACE_SEC
+                helpers.logInfoTS(string.format(
+                    "PauseTODGuard: ambiguous release; grace active reason=%s duration=%ds tod=%.2f mcp=%.0f baseline=%.0f cruise=%.0f vs=%.0f fmsPhase=%d graceUntil=%d",
+                    tostring(reason),
+                    pauseDuration,
+                    todDistance or -1,
+                    mcpAltitude or -1,
+                    tonumber(P.pauseTodGuardMcpAlt) or -1,
+                    fmcCruiseAltitude or -1,
+                    P.verticalspeed and tonumber(get(P.verticalspeed)) or 0,
+                    fmsPhase,
+                    P.pauseTodGuardReleasePendingUntil
+                ))
+            end
+        elseif action == "repause" then
+            P.pauseTodGuardReleasePendingUntil = nil
+            P.pauseTodGuardRepauseCount = (tonumber(P.pauseTodGuardRepauseCount) or 0) + 1
+            P.pauseTodGuardConfirmUntil = now + P.pauseTodGuard.CONFIRM_WINDOW_SEC
+            P.pauseTodGuardRepauseRequested = true
+            helpers.logInfoTS(string.format(
+                "PauseTODGuard: ambiguous release; re-pausing reason=%s duration=%ds tod=%.2f mcp=%.0f baseline=%.0f cruise=%.0f vs=%.0f fmsPhase=%d attempt=%d",
+                tostring(reason),
+                pauseDuration,
+                todDistance or -1,
+                mcpAltitude or -1,
+                tonumber(P.pauseTodGuardMcpAlt) or -1,
+                fmcCruiseAltitude or -1,
+                P.verticalspeed and tonumber(get(P.verticalspeed)) or 0,
+                fmsPhase,
+                P.pauseTodGuardRepauseCount
+            ))
+            helpers.command_once("sim/operation/pause_on")
+            P.speakConditionalNow("advice:pause_tod_restore",
+                "Pause at Top of Descent restored. Release Pause again to continue.", function()
+                    return P.configvalues[def.CONFIGTODPAUSEGUARD] == def.ON
+                        and (get(P.simpaused) == def.ON or P.pauseTodGuardRepauseRequested == true)
+                        and P.pauseTodGuardConfirmUntil ~= nil
+                        and not P.pauseTodGuard.isMcpDescentSelected(get(P.mcpaltitude), get(P.fmccruisealt))
+                end, 50)
+        else
+            P.pauseTodGuardReleasePendingUntil = nil
+            helpers.logInfoTS(string.format(
+                "PauseTODRuntime: release accepted reason=%s duration=%ds tod=%.2f mcp=%.0f baseline=%.0f cruise=%.0f vs=%.0f fmsPhase=%d",
+                tostring(reason),
+                pauseDuration,
+                todDistance or -1,
+                mcpAltitude or -1,
+                tonumber(P.pauseTodGuardMcpAlt) or -1,
+                fmcCruiseAltitude or -1,
+                P.verticalspeed and tonumber(get(P.verticalspeed)) or 0,
+                fmsPhase
+            ))
+            P.clearPauseTodGuardState()
+            P.pauseTodGuardCycleComplete = true
+        end
+    end
+
+    if currentPaused and P.pauseTodGuardProtected then
+        if P.pauseTodQuitDeadline and now >= P.pauseTodQuitDeadline and not P.pauseTodSaveState then
+            P.requestPauseTodSave(now)
+        end
+        P.updatePauseTodSave(now)
+    end
+
+    P.pauseTodGuardLastPaused = currentPaused
+end
+
+function P.updatePeriodicAutoSaveRuntime()
+    if not P.configvalues then return end
+    if P.ziboPortOwnsConfig(def.CONFIGSAVETIME) or isPeriodicAutoSaveDisabled() then
+        if P.savetimer ~= nil then
+            sasl.stopTimer(P.savetimer)
+            P.savetimer = nil
+        end
+        return
+    end
+
+    if P.savetimer == nil then
+        P.savetimer = sasl.createTimer()
+        sasl.startTimer(P.savetimer)
+    elseif sasl.getElapsedSeconds(P.savetimer) > (tonumber(P.configvalues[def.CONFIGSAVETIME]) or 0) then
+        if not P.isautosaveblockedbycrash() then
+            helpers.command_once("laminar/B738/tab/save_flight" .. tostring(P.getAutoSaveSlot()))
+        end
+        sasl.startTimer(P.savetimer)
+    end
 end
 
 P.autotaxipause = false
@@ -1303,8 +1699,14 @@ function P.initDevReloadControls()
 end
 
 function P.YalinitGlobal()
+    if P.conditionalSpeech then P.conditionalSpeech:clear() end
+    if P.conditionalSpeech then P.conditionalSpeech.stopped = false end
+    P.procedureSpeechOwners = {}
+    P.procedureSpeechContext = nil
 
     P.needstempinit = true
+
+    P.apuStartState = nil
 
     P.aircraftwasonground = false
 
@@ -1312,10 +1714,13 @@ function P.YalinitGlobal()
 
     P.altitudetimer = nil
 
-    P.pausetodtimer = nil
     P.pauseTodAutoDisabled = false
+    P.pauseTodAutoDisableMcpBaseline = nil
     P.pauseTodMonitorActive = false
     P.pauseTodMcpAltAtPrompt = nil
+    P.pauseTodGuardLastPaused = nil
+    P.pauseTodGuardCycleComplete = false
+    P.clearPauseTodGuardState()
     P.autoRestartDeferred = false
     P.autoRestartSemaphorePath = def.PLUGINOUTPUTPATH .. "yal_autorestart.sem"
     if helpers and helpers.file_exists_v2 and helpers.file_exists_v2(P.autoRestartSemaphorePath) then
@@ -1336,6 +1741,7 @@ function P.YalinitGlobal()
     P.dragRequiredAdviceLastWarnAt = nil
     P.dragRequiredWasActive = false
     P.dragRequiredAssistSuppressed = false
+    P.speedbrakeForgottenAssistSuppressed = false
     P.gearProtectionWasAirborne = false
     P.gearProtectionArmedUntil = nil
     P.gearProtectionActiveUntil = nil
@@ -1344,7 +1750,6 @@ function P.YalinitGlobal()
     P.cruiseAltMismatchKey = nil
     P.cruiseAltMismatchFirstSeenAt = nil
     P.cruiseAltMismatchLastWarnAt = nil
-    P.cruiseAltMismatchVnavAltWarned = false
     P.descentTriggerPhase = nil
     P.descentTriggerSince = nil
     P.descentTriggerHoldLogged = false
@@ -1360,6 +1765,14 @@ function P.YalinitGlobal()
 
     P.approachCourseMag = nil
     P.approachNavType = nil
+    P.departureNavCompletedSignature = nil
+    P.departureMcpSpeedContextKey = nil
+    P.departureMcpSpeedLastObserved = nil
+    P.departureMcpSpeedCandidate = nil
+    P.departureMcpSpeedCandidateSince = nil
+    P.departureMcpSpeedPilotOverride = nil
+    P.departureMcpSpeedOwnWriteTarget = nil
+    P.departureMcpSpeedOwnWriteUntil = nil
 
     P.xluaLoggingEnabled = nil
     P.xluaJitEnabled = nil
@@ -1381,15 +1794,41 @@ function P.YalinitGlobal()
     P.routeMayEndEarlyBadCount = 0
     P.routeMayEndEarlyLastDiff = nil
     P.routeEndsBeforeTodWarned = false
+    P.routeEndsBeforeTodTimer = nil
+    P.routeEndsBeforeTodBadCount = 0
+    P.routeEndsBeforeTodLastTod = nil
+    P.routeEndsBeforeTodLastDistDest = nil
+    P.routeEndsBeforeTodLastReference = nil
+    P.arrivalSetupWarningKey = nil
+    P.arrivalSetupMissingSince = nil
+    P.arrivalSetupEarlyWarned = false
+    P.arrivalSetupFinalWarned = false
+    P.arrivalSetupFallbackWarned = false
+    P.arrivalSetupWarningActive = false
     P.todResetMcpAdviceState = { key = nil, count = 0, spoken = 0 }
     P._takeoffN140CalloutLatched = false
+    P.staleDescentRestorePending = false
     P.autoUnicomRuntime = {
         sent = {},
         arrivalIcao = nil,
         arrivalRunway = nil,
+        arrivalEpoch = 0,
+        arrivalContextKey = nil,
+        arrivalLanded = false,
+        arrivalRunwaySnapshot = nil,
+        departureContextKey = nil,
+        descentEntryObserved = false,
+        descentFromAltitude = nil,
+        descentFromPressureAltitude = nil,
+        goAroundNotified = false,
+        goAroundEpoch = 0,
+        goAroundReportPending = false,
+        goAroundObservedAt = nil,
+        goAroundPayload = nil,
         arrivalTaxiEventsInitialized = false,
         arrivalBacktrackSince = nil,
         arrivalParkingSince = nil,
+        arrivalGroundBaselinePending = false,
         preflightPlanInitialized = false,
         preflightPlanWasActive = false,
         preflightPlanPending = nil,
@@ -1398,9 +1837,18 @@ function P.YalinitGlobal()
         holdInitialized = false,
         holdKey = nil,
         holdPayload = nil,
+        holdEntryPending = false,
+        holdEntryObservedAt = nil,
         holdExitSent = false,
         holdEstablishedSent = false,
+        holdEstablishedSince = nil,
         holdDescentSent = false,
+        holdCycle = 0,
+        holdLevelAltitude = nil,
+        holdDescentTargetAltitude = nil,
+        holdDescentSince = nil,
+        holdExitPending = nil,
+        holdApproachReleasedKey = nil,
         holdApproachBlocked = false,
         lastFmsPhase = nil,
         taxiEventsInitialized = false,
@@ -1414,7 +1862,13 @@ function P.YalinitGlobal()
         shortFinalSince = nil,
         cruiseInitialized = false,
         cruiseWaypoint = nil,
-        cruiseLastReportAt = nil
+        cruiseVectorActive = false,
+        cruiseLastReportAt = nil,
+        climbMcpCandidate = nil,
+        climbMcpCandidateSince = nil,
+        climbMcpStable = nil,
+        climbLevel = nil,
+        climbResumeLastAt = nil
     }
     P.approachPrepTriggerKey = nil
     P.approachPrepCompletedForKey = nil
@@ -1428,6 +1882,15 @@ function P.YalinitGlobal()
 
     P.windshieldIcingStarted = false
     P.windshieldIcingApplied = false
+    P.antiIceRuntime = P.antiIceLogic.newState()
+    P.antiIceFinalQuiet, P.antiIceMode = false, nil
+    P.antiIceAdviceState = {
+        engine = { key = nil, count = 0, spoken = 0, lastAt = nil },
+        wing = { key = nil, count = 0, spoken = 0, lastAt = nil }
+    }
+    P.antiIceLastEngineCommandAt = nil
+    P.antiIceLastWingCommandAt = nil
+    P.antiIceWingInhibitWarnedReason = nil
 
     P.runwayFrictionAdjusted = nil
     P.runwayFrictionSeen = nil
@@ -1459,10 +1922,6 @@ function P.YalinitGlobal()
     P.refdataAirportApiReady = false
     P.refdataLegacyTablesLatched = false
 
-    P.zibocalctable = {}
-
-    -------------------------------------------------------------------------------------------------------------- 
-
     P.proceduretable = {}
 
     --------------------------------------------------------------------------------------------------------------
@@ -1472,6 +1931,7 @@ function P.YalinitGlobal()
     P.ongoingpretaskindex = 1
 
     P.procedurelooptemplate = {
+        speechEpoch = 0,
         lock = def.NOPROCEDURE,
         stepindex = 0,
         currentStepName = "",
@@ -1485,6 +1945,7 @@ function P.YalinitGlobal()
         triggeredat = 0,
         setonabort = false,
         lastStepName = "",
+        viewAppliedStep = "",
         skipConfirmForStep = nil,
         adviceQueuedForStep = nil,
         adviceRepeatKey = nil,
@@ -1608,6 +2069,26 @@ function P.ziboPortOwnsConfig(configKey)
     return settingRef ~= nil and isProperty(settingRef)
 end
 
+function P.isHeadingSyncEnabled()
+    local settingRef = P.ziboPortFeatureSettings
+        and P.ziboPortFeatureSettings[def.CONFIGHEADINGSYNCINTERVAL]
+    if settingRef ~= nil and isProperty(settingRef) then
+        return (read_optional_number_dataref(settingRef) or 0) > 0
+    end
+    return (tonumber(P.configvalues and P.configvalues[def.CONFIGHEADINGSYNCINTERVAL]) or 0) > 0
+end
+
+function P.shouldSkipB1000McpHeadingForAutoSync()
+    if not P.isHeadingSyncEnabled() then return false end
+    if get(P.aponstat) ~= def.ON or get(P.aphdgselstat) ~= def.OFF then return false end
+
+    local finalLateralCaptured = (get(P.aploccapturedstat) >= def.CAPTURED)
+        or (get(P.aplpvloccapturedstat) >= def.CAPTURED)
+        or (get(P.apglsloccapturedstat) >= def.CAPTURED)
+        or (get(P.apfacloccapturedstat) >= def.CAPTURED)
+    return not finalLateralCaptured
+end
+
 local function bind_external_dataref(name, kind, index, silentMissing)
     if silentMissing and not probe_external_dataref(name, kind) then
         return nil, true
@@ -1710,22 +2191,50 @@ function P.bindExternalDatarefs(silentMissing)
         if probe_external_dataref("laminar/B738/refdata/api_version") then
             P.refdata.api_version = GP("laminar/B738/refdata/api_version")
         end
+        local refdataApiVersion = read_optional_number_dataref(P.refdata.api_version) or 0
         local navAvailable = GP("laminar/B738/refdata/nav/available")
+        P.refdata.nav = bindRefdataCategory(
+            "laminar/B738/refdata/nav/",
+            { "source_path" },
+            { "available", "row_count" },
+            { "ident", "region_filter", "airport_filter", "region", "airport", "name" },
+            {
+                "match_index", "request_seq", "result_seq", "status", "match_count",
+                "type", "lat", "lon", "frequency", "mag_var"
+            }
+        )
         P.refdata.nav.available = navAvailable
         if not (navAvailable and isProperty(navAvailable)) then
             return
         end
 
+        P.refdata.fix = bindRefdataCategory(
+            "laminar/B738/refdata/fix/",
+            { "source_path" },
+            { "available", "row_count" },
+            { "ident", "region_filter", "airport_filter", "region", "airport" },
+            {
+                "match_index", "request_seq", "result_seq", "status", "match_count",
+                "lat", "lon"
+            }
+        )
+
+        local aptQueryStrings = { "icao" }
+        local aptQueryNumbers = {
+            "request_seq", "result_seq", "status",
+            "lat", "lon", "transition_altitude_ft", "transition_level_ft",
+            "longest_runway_m", "elevation_ft", "airport_type", "has_ils", "max_rwy_ft"
+        }
+        if refdataApiVersion >= 4 then
+            aptQueryStrings[#aptQueryStrings + 1] = "station_name"
+            aptQueryNumbers[#aptQueryNumbers + 1] = "station_name_valid"
+        end
         P.refdata.apt = bindRefdataCategory(
             "laminar/B738/refdata/apt/",
             { "source_path" },
             { "available", "row_count" },
-            { "icao" },
-            {
-                "request_seq", "result_seq", "status",
-                "lat", "lon", "transition_altitude_ft", "transition_level_ft",
-                "longest_runway_m", "elevation_ft", "airport_type", "has_ils", "max_rwy_ft"
-            }
+            aptQueryStrings,
+            aptQueryNumbers
         )
         P.refdata.rnw = bindRefdataCategory(
             "laminar/B738/refdata/rnw/",
@@ -1802,6 +2311,44 @@ function P.bindExternalDatarefs(silentMissing)
             support_nav_role = GPS(base .. "support_nav_role"),
             support_nav_frequency_raw = GP(base .. "support_nav_frequency_raw")
         }
+
+        if probe_external_dataref(base .. "procedure_class_valid")
+            and probe_external_dataref(base .. "rnp_ar")
+            and probe_external_dataref(base .. "ian_eligible") then
+            P.approachRef.procedure_class_valid = GP(base .. "procedure_class_valid")
+            P.approachRef.rnp_ar = GP(base .. "rnp_ar")
+            P.approachRef.ian_eligible = GP(base .. "ian_eligible")
+        end
+        if probe_external_dataref(base .. "scat_selected")
+            and probe_external_dataref(base .. "scat_available")
+            and probe_external_dataref(base .. "scat_ident")
+            and probe_external_dataref(base .. "scat_channel")
+            and probe_external_dataref(base .. "scat_course_mag") then
+            P.approachRef.scat_selected = GP(base .. "scat_selected")
+            P.approachRef.scat_available = GP(base .. "scat_available")
+            P.approachRef.scat_ident = GPS(base .. "scat_ident")
+            P.approachRef.scat_channel = GP(base .. "scat_channel")
+            P.approachRef.scat_course_mag = GP(base .. "scat_course_mag")
+        end
+        if probe_external_dataref(base .. "selection_origin")
+            and probe_external_dataref(base .. "generated_final_id")
+            and probe_external_dataref(base .. "generated_final_valid")
+            and probe_external_dataref(base .. "generated_final_course_true_deg")
+            and probe_external_dataref(base .. "generated_ian_capable")
+            and probe_external_dataref(base .. "generated_mcp_course_valid")
+            and probe_external_dataref(base .. "generated_mcp_course_mag_deg")
+            and probe_external_dataref(base .. "generated_fac_display_mask")
+            and probe_external_dataref(base .. "generated_gp_display_mask") then
+            P.approachRef.selection_origin = GPS(base .. "selection_origin")
+            P.approachRef.generated_final_id = GPS(base .. "generated_final_id")
+            P.approachRef.generated_final_valid = GP(base .. "generated_final_valid")
+            P.approachRef.generated_final_course_true_deg = GPF(base .. "generated_final_course_true_deg")
+            P.approachRef.generated_ian_capable = GP(base .. "generated_ian_capable")
+            P.approachRef.generated_mcp_course_valid = GP(base .. "generated_mcp_course_valid")
+            P.approachRef.generated_mcp_course_mag_deg = GP(base .. "generated_mcp_course_mag_deg")
+            P.approachRef.generated_fac_display_mask = GP(base .. "generated_fac_display_mask")
+            P.approachRef.generated_gp_display_mask = GP(base .. "generated_gp_display_mask")
+        end
     end
 
     local function bindHoldRuntimeRefs()
@@ -1834,6 +2381,30 @@ function P.bindExternalDatarefs(silentMissing)
         P.fmsholdterm = GP("laminar/B738/fms/hold_term")
     end
 
+    local function bindOfpRuntimeRefs()
+        P.ofpRuntime = nil
+        local base = "laminar/B738/fms/ofp/"
+        if not probe_external_dataref(base .. "api_version") then
+            return
+        end
+
+        P.ofpRuntime = {
+            api_version = GP(base .. "api_version"),
+            update_seq = GP(base .. "update_seq"),
+            valid = GP(base .. "valid"),
+            origin_icao = GPS(base .. "origin_icao"),
+            origin_name = GPS(base .. "origin_name"),
+            destination_icao = GPS(base .. "destination_icao"),
+            destination_name = GPS(base .. "destination_name")
+        }
+        local version = read_optional_number_dataref(P.ofpRuntime.api_version)
+        local logKey = version and version >= 1 and tostring(math.floor(version)) or nil
+        if logKey and P.ofpRuntimeApiLogKey ~= logKey then
+            P.ofpRuntimeApiLogKey = logKey
+            helpers.logInfoTS("Zibo OFP Runtime API connected version=" .. logKey)
+        end
+    end
+
     local function bindSpeakStringSinkRefs()
         P.speakstringSink = nil
         if silentMissing and not probe_external_dataref("laminar/B738/speakstring_sink/version") then
@@ -1862,6 +2433,12 @@ function P.bindExternalDatarefs(silentMissing)
             control_result_code = GP("laminar/B738/speakstring_sink/control_result_code"),
             control_removed_count = GP("laminar/B738/speakstring_sink/control_removed_count")
         }
+        if probe_external_dataref("laminar/B738/speakstring_sink/managed_capabilities") then
+            P.speakstringSink.managed_capabilities = GP("laminar/B738/speakstring_sink/managed_capabilities")
+        end
+        if probe_external_dataref("laminar/B738/speakstring_sink/control_scope") then
+            P.speakstringSink.control_scope = GP("laminar/B738/speakstring_sink/control_scope")
+        end
         if helpers.configureSpeakStringSink then
             helpers.configureSpeakStringSink(P.speakstringSink)
         end
@@ -1899,6 +2476,7 @@ function P.bindExternalDatarefs(silentMissing)
         P.ziboDragRequired = nil
         P.ziboDragRequiredUnhandled = nil
         P.ziboDragRequiredAssist = nil
+        P.ziboLoadSaveRuntime = nil
         P.ziboPortFeatureSettings = {}
 
         local dragRequiredName = "zibomod/fms/drag_required"
@@ -1915,22 +2493,71 @@ function P.bindExternalDatarefs(silentMissing)
             P.ziboDragRequiredAssist = GP(dragRequiredAssistName)
         end
 
+        local loadSaveNames = {
+            load_save = "laminar/B738/load_save",
+            load_save2 = "laminar/B738/load_save2",
+            status = "laminar/B738/fms/load_save_status",
+            slot = "laminar/B738/fms/load_save_slot",
+            error_code = "laminar/B738/fms/load_save_error_code"
+        }
+        local completeLoadSaveRuntime = true
+        for _, name in pairs(loadSaveNames) do
+            if not probe_external_dataref(name) then
+                completeLoadSaveRuntime = false
+                break
+            end
+        end
+        if completeLoadSaveRuntime then
+            P.ziboLoadSaveRuntime = {}
+            for field, name in pairs(loadSaveNames) do
+                P.ziboLoadSaveRuntime[field] = GP(name)
+            end
+            if not P.ziboLoadSaveRuntimeLogged then
+                P.ziboLoadSaveRuntimeLogged = true
+                helpers.logInfoTS("Zibo load/save runtime status connected")
+            end
+        end
+
         local featureSettings = {
             { def.CONFIGWAKEOVERRIDE, "laminar/B738/effect/disable_xp_wake_effects" },
             { def.CONFIGRUNWAYFRICTIONCLAMP, "laminar/B738/effect/runway_friction_clamp" },
             { def.CONFIGLOWERDU, "laminar/B738/fms/sys_display_engine" },
             { def.CONFIGHIDEEFBS, "laminar/B738/fms/hide_efbs" },
             { def.CONFIGSPDRESTR250, "laminar/B738/fms/descent_speed_restriction_default" },
-            { def.CONFIGHEADINGSYNCINTERVAL, "laminar/B738/autopilot/heading_sync_interval" }
+            { def.CONFIGHEADINGSYNCINTERVAL, "laminar/B738/autopilot/heading_sync_interval" },
+            { def.CONFIGSAVETIME, {
+                "laminar/B738/fms/autosave_interval_sec",
+                "laminar/B738/fms/autosave_slot_first",
+                "laminar/B738/fms/autosave_slot_last"
+            } },
+            { def.CONFIGTRANSPONDER, "laminar/B738/fms/default_transponder_code" },
+            { def.CONFIGBANKANGLEMAX, "laminar/B738/autopilot/default_bank_angle_pos" }
         }
         local ownedConfigs = {}
         for _, featureSetting in ipairs(featureSettings) do
-            if probe_external_dataref(featureSetting[2]) then
-                local settingRef = GP(featureSetting[2])
-                if settingRef and isProperty(settingRef) then
-                    P.ziboPortFeatureSettings[featureSetting[1]] = settingRef
-                    ownedConfigs[#ownedConfigs + 1] = featureSetting[1]
+            local settingNames = featureSetting[2]
+            if type(settingNames) ~= "table" then
+                settingNames = { settingNames }
+            end
+            local settingRef = nil
+            local complete = true
+            for _, settingName in ipairs(settingNames) do
+                if not probe_external_dataref(settingName) then
+                    complete = false
+                    break
                 end
+                local currentRef = GP(settingName)
+                if not currentRef or not isProperty(currentRef) then
+                    complete = false
+                    break
+                end
+                if settingRef == nil then
+                    settingRef = currentRef
+                end
+            end
+            if complete and settingRef then
+                P.ziboPortFeatureSettings[featureSetting[1]] = settingRef
+                ownedConfigs[#ownedConfigs + 1] = featureSetting[1]
             end
         end
 
@@ -1956,6 +2583,7 @@ function P.bindExternalDatarefs(silentMissing)
     bindRefdataRefs()
     bindApproachRefRefs()
     bindHoldRuntimeRefs()
+    bindOfpRuntimeRefs()
     bindSpeakStringSinkRefs()
     bindZiboRaasRuntimeRefs()
     bindZiboPortRuntimeRefs()
@@ -2036,6 +2664,8 @@ function P.bindExternalDatarefs(silentMissing)
 
     P.apcmdastat = GP("laminar/B738/autopilot/cmd_a_status")
     P.apcmdbstat = GP("laminar/B738/autopilot/cmd_b_status")
+    P.apmastercaptstat = GP("laminar/B738/autopilot/master_capt_status")
+    P.apmasterfostat = GP("laminar/B738/autopilot/master_fo_status")
 
     P.apvnavstat = GP("laminar/B738/autopilot/vnav_status1")
     P.aplnavstat = GP("laminar/B738/autopilot/lnav_status")
@@ -2049,6 +2679,10 @@ function P.bindExternalDatarefs(silentMissing)
 
     P.mmrinstalled = GP("laminar/B738/fms/mmr")
     P.lpvinstalled = GP("laminar/B738/lpv_install")
+    P.navmmractmode = GP("laminar/B738/nav/mmr_act_mode")
+    P.navmmrtype = GP("laminar/B738/nav/mmr_type")
+    P.vhfnavsource = GP("laminar/B738/toggle_switch/vhf_nav_source")
+    P.iannotinstalled = GP("laminar/B738/ian_install")
     P.mmrcptactmode = GP("laminar/B738/mmr/cpt/act_mode")
     P.mmrcptactvalue = GP("laminar/B738/mmr/cpt/act_value")
     P.mmrcptstdbymode = GP("laminar/B738/mmr/cpt/stby_mode")
@@ -2113,6 +2747,9 @@ function P.bindExternalDatarefs(silentMissing)
     P.lgeardeployed = GPFAE("sim/aircraft/parts/acf_gear_deploy", 1)
     P.ngeardeployed = GPFAE("sim/aircraft/parts/acf_gear_deploy", 2)
     P.rgeardeployed = GPFAE("sim/aircraft/parts/acf_gear_deploy", 3)
+    P.nosegeartransit = GP("laminar/B738/annunciator/nose_gear_transit")
+    P.leftgeartransit = GP("laminar/B738/annunciator/left_gear_transit")
+    P.rightgeartransit = GP("laminar/B738/annunciator/right_gear_transit")
     P.rel_collapse1 = GP("sim/operation/failures/rel_collapse1")
     P.rel_collapse2 = GP("sim/operation/failures/rel_collapse2")
     P.rel_collapse3 = GP("sim/operation/failures/rel_collapse3")
@@ -2134,10 +2771,13 @@ function P.bindExternalDatarefs(silentMissing)
     P.gpuavailable = GP("laminar/B738/gpu_available")
     P.jetwaypoweravailable = GP("laminar/B738/jetway_power")
     P.autogategpu = GP("laminar/B738/autogate_gpu")
+    P.autogatenearest = GP("laminar/B738/autogate_nearest")
+    P.autogatenearestname = GPS("laminar/B738/autogate_nearest_name")
     P.gpuon = GP("sim/cockpit/electrical/gpu_on")
     P.engineairstart = GP("laminar/B738/engine/engine_air_start")
 
     P.apustarterpos = GP("laminar/B738/spring_toggle_switch/APU_start_pos")
+    P.apun1percent = GP("sim/cockpit2/electrical/APU_N1_percent")
     P.apupsi = GP("laminar/B738/air/apu_psi")
     P.apugenoffbus = GP("laminar/B738/annunciator/apu_gen_off_bus")
     P.apupowerbus1 = GP("laminar/B738/electrical/apu_power_bus1")
@@ -2232,7 +2872,33 @@ function P.bindExternalDatarefs(silentMissing)
     P.baroregionpas = GP("sim/weather/region/qnh_pas")
 
     P.frameice = GP("sim/flightmodel/failures/frm_ice")
+    P.frameice2 = GP("sim/flightmodel/failures/frm_ice2")
+    P.icedelta = GP("sim/flightmodel/failures/ice_delta")
     P.tatdegc = GP("laminar/B738/systems/temperature/tat_degc")
+    P.satdegc = GP("sim/weather/aircraft/temperature_ambient_deg_c")
+    P.aircraftprecipitation = GP("sim/weather/aircraft/precipitation_on_aircraft_ratio")
+    P.aircraftsnow = GP("sim/weather/aircraft/snow_on_aircraft_ratio")
+    P.aircrafthail = GP("sim/weather/aircraft/hail_on_aircraft_ratio")
+    P.aircraftvisibilitysm = GP("sim/weather/aircraft/visibility_reported_sm")
+    P.aircraftcloudcoverage1 = GPFAE("sim/weather/aircraft/cloud_coverage_percent", 1)
+    P.aircraftcloudcoverage2 = GPFAE("sim/weather/aircraft/cloud_coverage_percent", 2)
+    P.aircraftcloudcoverage3 = GPFAE("sim/weather/aircraft/cloud_coverage_percent", 3)
+    P.aircraftcloudbase1 = GPFAE("sim/weather/aircraft/cloud_base_msl_m", 1)
+    P.aircraftcloudbase2 = GPFAE("sim/weather/aircraft/cloud_base_msl_m", 2)
+    P.aircraftcloudbase3 = GPFAE("sim/weather/aircraft/cloud_base_msl_m", 3)
+    P.aircraftcloudtop1 = GPFAE("sim/weather/aircraft/cloud_tops_msl_m", 1)
+    P.aircraftcloudtop2 = GPFAE("sim/weather/aircraft/cloud_tops_msl_m", 2)
+    P.aircraftcloudtop3 = GPFAE("sim/weather/aircraft/cloud_tops_msl_m", 3)
+    P.antiIceTemperatureAltitudeRefs = {}
+    P.antiIceTemperatureAloftRefs = {}
+    for index = 1, 13 do
+        P.antiIceTemperatureAltitudeRefs[index] = GPFAE(
+            "sim/weather/region/temperature_altitude_msl_m", index)
+        P.antiIceTemperatureAloftRefs[index] = GPFAE(
+            "sim/weather/region/temperatures_aloft_deg_c", index)
+    end
+    P.pressurealtitudeft = GP("sim/flightmodel2/position/pressure_altitude")
+    P.totalflighttimesec = GP("sim/time/total_flight_time_sec")
 
     P.cabincruisealt = GP("sim/cockpit/pressure/max_allowable_altitude")
     P.cabinlandingalt = GP("laminar/B738/pressurization/knobs/landing_alt")
@@ -2277,6 +2943,10 @@ function P.bindExternalDatarefs(silentMissing)
     P.efisposfopos = GP("laminar/B738/pfd/gps1_pos_fo_show")
     P.efisvorpilotpos = GP("laminar/B738/EFIS/EFIS_vor_on")
     P.efisvorfopos = GP("laminar/B738/EFIS/fo/EFIS_vor_on")
+    P.efisvor1pilotpos = GP("laminar/B738/EFIS_control/capt/vor1_off_pos")
+    P.efisvor2pilotpos = GP("laminar/B738/EFIS_control/capt/vor2_off_pos")
+    P.efisvor1fopos = GP("laminar/B738/EFIS_control/fo/vor1_off_pos")
+    P.efisvor2fopos = GP("laminar/B738/EFIS_control/fo/vor2_off_pos")
 
     P.n1setsource = GP("laminar/B738/toggle_switch/n1_set_source")
 
@@ -2308,6 +2978,12 @@ function P.bindExternalDatarefs(silentMissing)
     P.fmslegs = GP("laminar/B738/fms/legs")
     P.fmslegslat = GP("laminar/B738/fms/legs_lat")
     P.fmslegslon = GP("laminar/B738/fms/legs_lon")
+    P.fmslegscrsmag = GP("laminar/B738/fms/legs_crs_mag")
+    P.fmsvnavidx = GP("laminar/B738/fms/vnav_idx")
+    P.fmscustomwptnum = GP("laminar/B738/fms/custom_wpt_num")
+    P.fmscustomwptid = GPS("laminar/B738/fms/custom_wpt_id")
+    P.fmscustomwptlat = GP("laminar/B738/fms/custom_wpt_lat")
+    P.fmscustomwptlon = GP("laminar/B738/fms/custom_wpt_lon")
     P.fmslegsmodactive = nil
     if probe_external_dataref("laminar/B738/fms/legs_mod_active") then
         P.fmslegsmodactive = GP("laminar/B738/fms/legs_mod_active")
@@ -2367,6 +3043,7 @@ function P.bindExternalDatarefs(silentMissing)
     P.vref25 = GP("laminar/B738/FMS/vref_25")
     P.vref30 = GP("laminar/B738/FMS/vref_30")
     P.vref40 = GP("laminar/B738/FMS/vref_40")
+    P.approachspeed = GP("laminar/B738/FMS/approach_speed")
     P.vrefapproachwindcorr = GP("laminar/B738/FMS/approach_wind_corr")
     P.fmclandinggw = GP("laminar/B738/FMS/fmc_gw_app")
     P.fmctakeoffgw = GP("laminar/B738/FMS/fmc_gw")
@@ -2442,6 +3119,30 @@ function P.bindExternalDatarefs(silentMissing)
     return missingCount
 end
 
+function P.syncDebugLogLevel()
+    local current_level = sasl.getLogLevel()
+    if current_level == P.lastPolledDebugLevel then return false end
+
+    if P.debugLevelDataref and isProperty(P.debugLevelDataref)
+        and get(P.debugLevelDataref) ~= current_level then
+        set(P.debugLevelDataref, current_level)
+    end
+    local debug_enabled = current_level == LOG_DEBUG
+    local xlua_level = debug_enabled and 1 or 0
+    if P.xluaLoggingEnabled and isProperty(P.xluaLoggingEnabled)
+        and get(P.xluaLoggingEnabled) ~= xlua_level then
+        set(P.xluaLoggingEnabled, xlua_level)
+    end
+    local hop_level = debug_enabled and 3 or 1
+    if P.hoppie and P.hoppie.debug_level and isProperty(P.hoppie.debug_level)
+        and get(P.hoppie.debug_level) ~= hop_level then
+        set(P.hoppie.debug_level, hop_level)
+    end
+    P.lastPolledDebugLevel = current_level
+    sasl.logDebug("Debug level change detected by poll. Saved to dataref: " .. current_level)
+    return true
+end
+
 function P.initDataref()
 
     local debug_dataref_path = def.APPNAMEPREFIX .. "/state/debuglevel"
@@ -2471,7 +3172,7 @@ function P.initDataref()
     sasl.setLogLevel(stored_level)
     P.lastPolledDebugLevel = stored_level
     helpers.logInfoTS("Debug Log Level set to: " .. stored_level)
-    if P.xluaLoggingEnabled then
+    if P.xluaLoggingEnabled and get(P.xluaLoggingEnabled) ~= (stored_level == LOG_DEBUG and 1 or 0) then
         set(P.xluaLoggingEnabled, stored_level == LOG_DEBUG and 1 or 0)
     end
 
@@ -2522,7 +3223,9 @@ function P.initDataref()
             for idx = 1, expectedSize do migratedValues[idx] = 0 end
 
             local insertIndex = nil
-            if not (currentSize == expectedSize - 1 and expectedSize == def.SETAUTOBRAKEPROCEDURE) then
+            if not (currentSize == expectedSize - 1
+                and (expectedSize == def.SETAUTOBRAKEPROCEDURE
+                    or expectedSize == def.DEPARTURENAVPROCEDURE)) then
                 insertIndex = math.min(def.PACKSRESTOREPROCEDURE or (expectedSize - currentSize + 1), expectedSize)
             end
 
@@ -2637,6 +3340,41 @@ function P.initDataref()
     P.flightstate = get(P.flightstatedr)
     helpers.logInfoTS("Flightstate restored to: " .. P.flightstate)
 
+    local departureAltPath = def.APPNAMEPREFIX .. "/state/departure_mcp_altitude_reviewed"
+    P.departureMcpAltitudeReviewedDr = globalProperty(departureAltPath)
+    if not isProperty(P.departureMcpAltitudeReviewedDr) then
+        P.departureMcpAltitudeReviewedDr = createGlobalPropertyi(departureAltPath, 0, false, true, true)
+    end
+
+    local pause_tod_owner_path = def.APPNAMEPREFIX .. "/state/pause_tod_auto_disabled"
+    local pause_tod_owner_handle = globalProperty(pause_tod_owner_path)
+    if not isProperty(pause_tod_owner_handle) then
+        helpers.logInfoTS("Dataref '" .. pause_tod_owner_path .. "' not found. Creating it now.")
+        P.pauseTodAutoDisabledDr = createGlobalPropertyi(pause_tod_owner_path, 0, false, true, true)
+    else
+        helpers.logInfoTS("Found existing dataref: '" .. pause_tod_owner_path .. "'")
+        P.pauseTodAutoDisabledDr = pause_tod_owner_handle
+    end
+    local stored_pause_tod_owner = tonumber(get(P.pauseTodAutoDisabledDr)) or 0
+    if stored_pause_tod_owner ~= 0 and stored_pause_tod_owner ~= 1 then
+        stored_pause_tod_owner = 0
+        set(P.pauseTodAutoDisabledDr, stored_pause_tod_owner)
+    end
+    P.pauseTodAutoDisabled = stored_pause_tod_owner == 1
+    -- Retain observed MCP movement across reloads, separately from static preselection.
+    local pause_tod_baseline_path = def.APPNAMEPREFIX .. "/state/pause_tod_mcp_baseline"
+    local pause_tod_baseline_handle = globalProperty(pause_tod_baseline_path)
+    if not isProperty(pause_tod_baseline_handle) then
+        helpers.logInfoTS("Dataref '" .. pause_tod_baseline_path .. "' not found. Creating it now.")
+        P.pauseTodAutoDisableMcpBaselineDr = createGlobalPropertyf(pause_tod_baseline_path, 0, false, true, true)
+    else
+        P.pauseTodAutoDisableMcpBaselineDr = pause_tod_baseline_handle
+    end
+    P.setPauseTodAutoDisabled(P.pauseTodAutoDisabled, get(P.pauseTodAutoDisableMcpBaselineDr))
+    if P.pauseTodAutoDisabled then
+        helpers.logInfoTS("PauseTODMonitor: restored temporary pause_td ownership from state dataref")
+    end
+
     P.initialExternalDatarefMissingCount = P.bindExternalDatarefs(true)
     P.needsPostStartupDatarefRebind = true
     P.externalDatarefsPostStartupDone = false
@@ -2699,10 +3437,12 @@ function P.initDataref()
 
     if P.hoppie.debug_level then
         local level = sasl.getLogLevel() == LOG_DEBUG and 3 or 1
-        set(P.hoppie.debug_level, level)
+        if get(P.hoppie.debug_level) ~= level then set(P.hoppie.debug_level, level) end
     end
 
     P.needstempinit = true
+    P.ensureApuStartCommandHook()
+    P.updateApuStartState()
 end
 
 --------------------------------------------------------------------------------------------------------------
@@ -2788,13 +3528,415 @@ function P.getAirportRefdata(icao)
     return fallbackAirportRefdata(icao, true)
 end
 
+function P.getDepartureNavContext(includeData)
+    local context = {
+        icao = P.depicao and get(P.depicao) or "",
+        runway = P.deprwy and get(P.deprwy) or "",
+        sid = P.fmsselectedsid and get(P.fmsselectedsid) or "",
+        transition = ""
+    }
+    if not includeData then
+        return context
+    end
+
+    local lines, sourcePath, sourceKind = nil, nil, nil
+    if refdata and refdata.getCIFPLines then
+        lines, sourcePath, sourceKind = refdata.getCIFPLines(context.icao)
+    elseif helpers.loadLegacyCIFPLines then
+        lines, sourcePath = helpers.loadLegacyCIFPLines(context.icao)
+        sourceKind = lines and "legacy" or nil
+    end
+    context.cifpLines = lines
+    context.cifpSourcePath = sourcePath
+    context.cifpSourceKind = sourceKind
+    context.lookupNavaid = function(ident, region)
+        return P.getDepartureNavNavaid(ident, region, context.icao)
+    end
+    return context
+end
+
+function P.getDepartureNavSignature()
+    return P.departureNavResolver.contextSignature(P.getDepartureNavContext(false))
+end
+
+function P.checkDepartureNavParentStep(loop, parentProcId)
+    local signature = P.getDepartureNavSignature()
+    if P.departureNavCompletedSignature == signature then
+        loop.departureNavChildPending = nil
+        loop.departureNavPendingPlan = nil
+        return true
+    end
+    if loop.departureNavChildPending then
+        return false
+    end
+    if not loop.departureNavPendingPlan
+        or loop.departureNavPendingPlan.signature ~= signature then
+        loop.departureNavPendingPlan = P.resolveDepartureNavPlan()
+    end
+    local plan = loop.departureNavPendingPlan
+    if not plan or plan.status ~= "actionable" then
+        local retryAtBeforeTaxi = parentProcId == def.COCKPITINITPROCEDURE
+            and P.departureNavResolver.shouldRetryAtBeforeTaxi(plan and plan.status)
+        if not retryAtBeforeTaxi then
+            P.completeDepartureNavEvaluation(plan or signature)
+        end
+        loop.departureNavPendingPlan = nil
+        return true
+    end
+    return false
+end
+
+function P.runDepartureNavParentStep(loop, parentProcId)
+    local childLoop = P.loopStateTables[3]
+    if childLoop and childLoop.lock == def.DEPARTURENAVPROCEDURE then
+        loop.departureNavChildPending = true
+        return
+    end
+    if childLoop and childLoop.lock == def.NOPROCEDURE then
+        if P.triggerChildProcedure(1, parentProcId, def.DEPARTURENAVPROCEDURE, false) then
+            loop.departureNavChildPending = true
+            P.setDepartureNavLoopPlan(childLoop, loop.departureNavPendingPlan)
+            P.saveLoopState(childLoop, 3)
+            loop.departureNavPendingPlan = nil
+        end
+    end
+end
+
+function P.getDepartureNavNavaid(ident, region, departureIcao)
+    local airport = P.getAirportRefdata(departureIcao)
+    local latitude = airport and tonumber(airport.latitude) or nil
+    local longitude = airport and tonumber(airport.longitude) or nil
+    local apiReady = refdata and refdata.isCategoryAvailable
+        and refdata.isCategoryAvailable("nav") == true
+    if apiReady and refdata.getNavByIdent then
+        return refdata.getNavByIdent(ident, latitude, longitude, region, "")
+    end
+
+    if not P.ensureLegacyNavdataTable("departure-nav") then
+        return nil
+    end
+    local wantedIdent = helpers.forceCleanString(tostring(ident or "")):upper()
+    local wantedRegion = helpers.forceCleanString(tostring(region or "")):upper()
+    local best = nil
+    local bestDistance = nil
+    local selectedFrequency = nil
+    for _, entry in pairs(P.navdatatable or {}) do
+        local entryIdent = helpers.forceCleanString(tostring(entry[def.DESTNAVID] or "")):upper()
+        local entryRegion = helpers.forceCleanString(tostring(entry[def.DESTICAO] or "")):upper()
+        local frequency = tonumber(entry[def.DESTFREQ])
+        if entry[def.DESTNAVTYPE] == def.NAVTYPEVOR
+            and entryIdent == wantedIdent
+            and (wantedRegion == "" or entryRegion == wantedRegion)
+            and frequency and frequency >= 10800 and frequency <= 11795 then
+            if selectedFrequency and selectedFrequency ~= frequency then
+                return nil
+            end
+            selectedFrequency = frequency
+            local distance = nil
+            if latitude and longitude then
+                distance = helpers.getdistance(
+                    latitude,
+                    longitude,
+                    tonumber(entry[def.DESTLATPOS]) or 0,
+                    tonumber(entry[def.DESTLONPOS]) or 0
+                )
+            end
+            if not best or (distance and (not bestDistance or distance < bestDistance)) then
+                best = {
+                    ident = entryIdent,
+                    region = entryRegion,
+                    frequency = frequency,
+                    type = entry[def.DESTNAVDME] and 2 or 1,
+                    _source = "legacy"
+                }
+                bestDistance = distance
+            end
+        end
+    end
+    return best
+end
+
+function P.resolveDepartureNavPlan()
+    local context = P.getDepartureNavContext(true)
+    local plan = P.departureNavResolver.resolve(context)
+    helpers.logInfoTS(string.format(
+        "DepartureNAV: status=%s icao=%s runway=%s sid=%s source=%s",
+        tostring(plan and plan.status or "error"),
+        tostring(context.icao or ""),
+        tostring(context.runway or ""),
+        tostring(context.sid or ""),
+        tostring(context.cifpSourceKind or "none")
+    ))
+    return plan
+end
+
+function P.completeDepartureNavEvaluation(planOrSignature)
+    local signature = type(planOrSignature) == "table"
+        and planOrSignature.signature or planOrSignature
+    P.departureNavCompletedSignature = signature or P.getDepartureNavSignature()
+    local proc = P.proceduretable and P.proceduretable[def.DEPARTURENAVPROCEDURE]
+    if proc then proc.set = true end
+    if P.ProcSetStatusarraydr then
+        set(P.ProcSetStatusarraydr, 1, def.DEPARTURENAVPROCEDURE)
+    end
+end
+
+function P.setDepartureNavLoopPlan(loop, plan)
+    if not loop or not plan or not plan.captain then return false end
+    loop.departureNavSignature = plan.signature
+    loop.departureNavIdent = plan.captain.ident
+    loop.departureNavFrequency = plan.captain.frequency
+    loop.departureNavCourse = plan.captain.course
+    loop.departureNavType = plan.captain.navType
+    loop.departureNavSource = plan.captain.source
+    return true
+end
+
+function P.getDepartureNavLoopPlan(loop)
+    if not loop or not loop.departureNavIdent
+        or not loop.departureNavFrequency or loop.departureNavCourse == nil then
+        return nil
+    end
+    return {
+        signature = loop.departureNavSignature,
+        status = "actionable",
+        captain = {
+            ident = loop.departureNavIdent,
+            frequency = loop.departureNavFrequency,
+            course = loop.departureNavCourse,
+            navType = loop.departureNavType,
+            source = loop.departureNavSource
+        }
+    }
+end
+
+function P.getApproachPreparationSelectionKey()
+    local icao = P.desicao and get(P.desicao)
+    local runway = P.desrwy and get(P.desrwy)
+    local approach = P.fmsselectedapp and helpers.normalizeRawSelectedApproachId(get(P.fmsselectedapp))
+    if not icao or icao == "" or not runway or runway == "" or not approach then return nil end
+    return tostring(icao) .. "|" .. tostring(runway) .. "|" .. approach
+end
+
+function P.shouldPrepareRnavIan(loop, plan)
+    if not loop or not loop.ianPreparationSelectionKey
+        or loop.ianPreparationSelectionKey ~= P.getApproachPreparationSelectionKey()
+        or not P.iannotinstalled or get(P.iannotinstalled) ~= def.OFF then return false end
+    local guidance = plan and plan.guidanceProfile
+    if not guidance or guidance.approachFamily ~= "rnav" or guidance.isLateralOnly then return false end
+    if loop.generatedFinalId then
+        local generated = P.getSetIlsGeneratedSnapshot(loop)
+        return generated ~= nil and generated.generated_ian_capable == true
+    end
+    local snapshot = loop.approachRefAccepted and loop.approachRefSnapshot
+    if snapshot and not snapshot.course_valid then return false end
+    -- Static API eligibility can precede FAC availability while an old landing source is selected.
+    if guidance.procedureClassValid then return guidance.ianEligible == true end
+    return guidance.facGpPossible == true
+end
+
+function P.getIanRelevantReceiver()
+    local source = P.vhfnavsource and tonumber(get(P.vhfnavsource))
+    if source == -1 then return def.MMRCAPTAIN end
+    if source == 1 then return def.MMRFO end
+    if source ~= 0 then return nil end
+
+    local cmdA = P.apcmdastat and get(P.apcmdastat)
+    local cmdB = P.apcmdbstat and get(P.apcmdbstat)
+    if cmdA == def.ON and cmdB == def.OFF then return def.MMRCAPTAIN end
+    if cmdB == def.ON and cmdA == def.OFF then return def.MMRFO end
+    if cmdA ~= def.OFF or cmdB ~= def.OFF then return nil end
+
+    local captain = P.apmastercaptstat and get(P.apmastercaptstat)
+    local fo = P.apmasterfostat and get(P.apmasterfostat)
+    if captain == def.ON and fo == def.OFF then return def.MMRCAPTAIN end
+    if fo == def.ON and captain == def.OFF then return def.MMRFO end
+    -- With neither CMD nor FD master active, keep YAL's Captain-side policy.
+    if captain == def.OFF and fo == def.OFF then return def.MMRCAPTAIN end
+    return nil
+end
+
+function P.getIanReceiverPreparation(side)
+    if side ~= def.MMRCAPTAIN and side ~= def.MMRFO then return nil end
+    if side ~= P.getIanRelevantReceiver() then return nil end
+    if P.fmsilsdisable and get(P.fmsilsdisable) == def.ON then return { ready = true } end
+    local prefix = side == def.MMRCAPTAIN and "mmrcpt" or "mmrfo"
+    local nav = P["nav" .. side .. "freq"]
+    local mode, active = P[prefix .. "actmode"], P[prefix .. "actvalue"]
+    local frequency = nav and tonumber(get(nav))
+    local installed = P.mmrinstalled and get(P.mmrinstalled)
+    if not frequency or frequency < 10800 or frequency > 11795 or frequency % 5 ~= 0
+        or (installed ~= def.ON and installed ~= def.OFF) then return nil end
+    local activeMode = mode and tonumber(get(mode))
+    local activeValue = active and tonumber(get(active))
+    if installed == def.ON and (not activeMode or activeMode < def.MMRVOR or activeMode > def.MMRLPV
+        or activeMode % 1 ~= 0 or not activeValue or activeValue ~= activeValue
+        or activeValue < 0 or activeValue > 99999) then return nil end
+    local function isVorFrequency(value)
+        return value and value >= 10800 and value <= 11795 and value % 5 == 0
+            and (value >= 11200 or math.floor(value / 10) % 2 == 0)
+    end
+    local target = installed == def.ON and activeMode == def.MMRVOR
+        and isVorFrequency(activeValue) and activeValue or nil
+    target = target or (isVorFrequency(frequency) and frequency) or 10800
+    return {
+        frequency = target,
+        ready = frequency == target and (installed ~= def.ON
+            or (activeMode == def.MMRVOR and activeValue == target))
+    }
+end
+
+function P.prepareIanReceiver(side)
+    local tune = P.getIanReceiverPreparation(side)
+    if not tune or tune.ready then return end
+    local prefix = side == def.MMRCAPTAIN and "mmrcpt" or "mmrfo"
+    local nav, standby = P["nav" .. side .. "freq"], P["nav" .. side .. "stdbyfreq"]
+    local mode, active = P[prefix .. "actmode"], P[prefix .. "actvalue"]
+    if get(P.mmrinstalled) == def.ON
+        and (get(mode) ~= def.MMRVOR or get(active) ~= tune.frequency) then
+        helpers.mmrCopyActToStby(side)
+        set(mode, def.MMRVOR)
+        set(active, tune.frequency)
+    end
+    if get(nav) ~= tune.frequency then
+        set(standby, get(nav))
+        set(nav, tune.frequency)
+    end
+end
+
+function P.ianReceiverAdvice(side)
+    local tune = P.getIanReceiverPreparation(side)
+    if not tune or tune.ready then return false end
+    return "Set " .. (side == def.MMRCAPTAIN and "Captain" or "Copilot")
+        .. " N A V frequency " .. helpers.addspaces(helpers.formatILSFrequency(tune.frequency)) .. " for I A N"
+end
+
+function P.getEfisVorSelectorPosition(side, receiver)
+    if (side ~= "capt" and side ~= "fo") or (receiver ~= 1 and receiver ~= 2) then return nil end
+    local ref = P["efisvor" .. receiver .. (side == "capt" and "pilotpos" or "fopos")]
+    return ref and tonumber(get(ref)) or nil
+end
+
+function P.isEfisVorSelected(side, receiver)
+    local position = P.getEfisVorSelectorPosition(side, receiver)
+    return position ~= nil and math.abs(position - 1) <= 0.01
+end
+
+function P.selectEfisVor(side, receiver)
+    local position = P.getEfisVorSelectorPosition(side, receiver)
+    -- One detent per procedure cycle; do not send another command during animation.
+    if position and (math.abs(position + 1) <= 0.01 or math.abs(position) <= 0.01) then
+        helpers.command_once("laminar/B738/EFIS_control/" .. side .. "/vor" .. receiver .. "_off_up")
+    end
+end
+
+function P.departureNavTuneMatches(plan)
+    local target = plan and plan.captain
+    if not target then return true end
+    if get(P.mmrinstalled) == def.ON then
+        return get(P.mmrcptactmode) == def.MMRVOR
+            and get(P.mmrcptactvalue) == target.frequency
+    end
+    return get(P.nav1freq) == target.frequency
+end
+
+function P.applyDepartureNavTune(plan)
+    local target = plan and plan.captain
+    if not target then return end
+    if get(P.mmrinstalled) == def.ON then
+        helpers.mmrCopyActToStby(def.MMRCAPTAIN)
+        set(P.mmrcptactmode, def.MMRVOR)
+        set(P.mmrcptactvalue, target.frequency)
+    end
+    set(P.nav1stdbyfreq, get(P.nav1freq))
+    set(P.nav1freq, target.frequency)
+end
+
+function P.departureNavTuneText(plan, confirmation)
+    local target = plan and plan.captain
+    if not target then return false end
+    local ident = helpers.spellNato(target.ident)
+    local frequency = helpers.addspaces(helpers.formatILSFrequency(target.frequency))
+    if confirmation then
+        return "Captain V O R " .. ident .. " frequency checked and " .. frequency
+    end
+    return "Set Captain V O R " .. ident .. " frequency " .. frequency
+end
+
+function P.departureNavCourseMatches(plan)
+    local target = plan and plan.captain
+    return not target or helpers.roundnumber(get(P.mcppilotcourse)) == target.course
+end
+
+function P.applyDepartureNavCourse(plan)
+    local target = plan and plan.captain
+    if target then set(P.mcppilotcourse, target.course) end
+end
+
+function P.departureNavCourseText(plan, confirmation)
+    local target = plan and plan.captain
+    if not target then return false end
+    local course = helpers.addspaces(helpers.padNumberWithZerosStrict(target.course, 3))
+    if confirmation then
+        return "Captain Course checked and " .. course
+    end
+    return "Set Captain Course " .. course
+end
+
+function P.updateDepartureNavSetup()
+    if not P.configvalues or P.configvalues[def.CONFIGDEPARTURENAVSETUP] ~= def.ON then
+        return
+    end
+    if get(P.airgroundsensor) ~= def.ON or P.flightstate ~= def.FLIGHTSTATEPREFLIGHT then
+        return
+    end
+    if (tonumber(get(P.groundspeed)) or 0) > 2 then
+        return
+    end
+    local beforeTaxi = P.proceduretable and P.proceduretable[def.BEFORETAXIPROCEDURE]
+    if not (beforeTaxi and beforeTaxi.set) then
+        return
+    end
+    local beforeTakeoff = P.proceduretable[def.BEFORETAKEOFFPROCEDURE]
+    if (beforeTakeoff and beforeTakeoff.set)
+        or (P.procedureloop1 and P.procedureloop1.lock == def.BEFORETAKEOFFPROCEDURE) then
+        return
+    end
+    if P.procedureloop1
+        and (P.procedureloop1.lock == def.COCKPITINITPROCEDURE
+            or P.procedureloop1.lock == def.BEFORETAXIPROCEDURE) then
+        return
+    end
+    if not (P.procedureloop3 and P.procedureloop3.lock == def.NOPROCEDURE) then
+        return
+    end
+    local signature = P.getDepartureNavSignature()
+    if signature == P.departureNavCompletedSignature then
+        return
+    end
+    helpers.logInfoTS("DepartureNAV: departure context changed; reevaluating")
+    local plan = P.resolveDepartureNavPlan()
+    if not plan or plan.status ~= "actionable" then
+        P.completeDepartureNavEvaluation(plan or signature)
+        return
+    end
+    if P.triggerprocedure(def.DEPARTURENAVPROCEDURE, false) then
+        P.setDepartureNavLoopPlan(P.procedureloop3, plan)
+        P.saveLoopState(P.procedureloop3, 3)
+    end
+end
+
 function P.getAirportElevationFt(icao, fallbackFt)
     local airport = P.getAirportRefdata(icao)
     local elevation = validRefNumber(airport and airport.elevation_ft)
-    if elevation ~= nil then
+    if elevation ~= nil and elevation == elevation and math.abs(elevation) < math.huge then
         return elevation, airport and airport._source or nil
     end
-    return validRefNumber(fallbackFt), "fallback"
+    local fallback = validRefNumber(fallbackFt)
+    if fallback ~= nil and fallback == fallback and math.abs(fallback) < math.huge then
+        return fallback, "fallback"
+    end
+    return nil, "fallback"
 end
 
 function P.getDepartureAirportElevationFt()
@@ -2813,7 +3955,8 @@ end
 
 function P.getDestinationAirportElevationFt()
     local rwyAlt = validRefNumber(get(P.desrwyalt))
-    local fallbackFt = (rwyAlt and rwyAlt > -1000) and rwyAlt or nil
+    -- This FMS value has no validity flag: zero alone cannot prove sea level.
+    local fallbackFt = (rwyAlt and rwyAlt ~= 0 and rwyAlt > -1000) and rwyAlt or nil
     return P.getAirportElevationFt(get(P.desicao), fallbackFt)
 end
 
@@ -2946,6 +4089,7 @@ end
 -------------------------------------------------------------------------------------------------------------- 
 function P.resetLoopState(loopTable)
     if not loopTable then return end -- Safety check
+    loopTable.speechEpoch = (loopTable.speechEpoch or 0) + 1
 
     local cleanTemplate = P.procedurelooptemplate -- Use the master template
 
@@ -2958,6 +4102,7 @@ function P.resetLoopState(loopTable)
     loopTable.lastActiveTime = 0                     -- Setzt auf 0
     loopTable.currentStepName = nil                       -- Explizit nil setzen
     loopTable.lastStepName = nil                           -- Explizit nil setzen
+    loopTable.viewAppliedStep = nil
     loopTable.procedurenotpossible = cleanTemplate.procedurenotpossible -- Setzt auf false
     loopTable.triggeredmanually = cleanTemplate.triggeredmanually -- Setzt auf false (Standard)
     loopTable.triggeredat = 0
@@ -3368,7 +4513,6 @@ function P.initializeScript()
     if P.configvalues[def.CONFIGAUTOTAXIGUIDANCE] == def.ON then
         helpers.requestGlobalAptIndex("startup")
     end
-    P.zibocalctable = helpers.loadZiboReferenceTables() or {}
     if (sasl.getLogLevel() == LOG_DEBUG) then
         if P.legacyNavdataLoaded then
             helpers.writenavdatatable(P.navdatatable)
@@ -3376,7 +4520,6 @@ function P.initializeScript()
         if P.legacyAirportdataLoaded then
             helpers.writeairportdatatable(P.airportdatatable)
         end
-        helpers.writeZiboCalcTable(P.zibocalctable)
         helpers.writetaxidatatable()
     end
 
@@ -3405,6 +4548,14 @@ function P.yalresetForNewFlight()
     P.initDataref()
     refdata.initialize(P, helpers)
     P.readconfig()
+
+    P.flightstate = def.FLIGHTSTATEPREFLIGHT
+    set(P.flightstatedr, P.flightstate)
+    set(P.departureMcpAltitudeReviewedDr, 0)
+    P.isReloadWithinSession = false
+    if P.taxiComponent and P.taxiComponent.resetForNewFlight then
+        P.taxiComponent:resetForNewFlight()
+    end
 
     -- Reset locks explicitly for a new flight
     P.procedureloop1.lock = def.NOPROCEDURE
@@ -3436,7 +4587,7 @@ function P.yalresetForNewFlight()
     P.baselineAutoUnicomRuntimeEvents()
 
     P.prepareRefdataLegacyTables("new-flight-reset")
-    P.zibocalctable = helpers.loadZiboReferenceTables() or {}
+    P.publishRuntimeEvent("flight.reset")
     if (sasl.getLogLevel() == LOG_DEBUG) then
         if P.legacyNavdataLoaded then
             helpers.writenavdatatable(P.navdatatable)
@@ -3444,7 +4595,6 @@ function P.yalresetForNewFlight()
         if P.legacyAirportdataLoaded then
             helpers.writeairportdatatable(P.airportdatatable)
         end
-        helpers.writeZiboCalcTable(P.zibocalctable)
     end
 
     P.commandtableentry(def.TEXT, "Reset for a new flight done.")
@@ -3567,7 +4717,6 @@ function P.yalreset()
 
     -- Rest (Refdata/Legacy fallback vorbereiten etc.)
     P.prepareRefdataLegacyTables("yal-reset")
-    P.zibocalctable = helpers.loadZiboReferenceTables() or {}
     if (sasl.getLogLevel() == LOG_DEBUG) then
         if P.legacyNavdataLoaded then
             helpers.writenavdatatable(P.navdatatable)
@@ -3726,6 +4875,14 @@ function P.setview(view, normalizeFirst)
     return commandIssued
 end
 
+function P.setProcedureStepView(loop, stepName, step, procData)
+    if loop.viewAppliedStep == stepName then return false end
+    local changed = P.setview(step.view(loop, procData), step.normalize == true)
+    -- Other loops may select another view before this step runs again.
+    loop.viewAppliedStep = stepName
+    return changed
+end
+
 local function map_runway_friction(value)
     if value <= def.RUNWAY_FRICTION_MAX_WET then
         return def.RUNWAY_FRICTION_WET
@@ -3815,6 +4972,10 @@ function P.defaultSpeakStringKey(entryType, text)
 end
 
 function P.clearYalQueuedSpeech(messageKey)
+    if P.conditionalSpeech then
+        if messageKey then P.conditionalSpeech:cancel(messageKey)
+        else P.conditionalSpeech:clear() end
+    end
     for i = #P.commandtable, 1, -1 do
         local entry = P.commandtable[i]
         if entry and (entry[1] == def.TEXT or entry[1] == def.TAXI) then
@@ -3825,13 +4986,28 @@ function P.clearYalQueuedSpeech(messageKey)
         end
     end
 
-    if helpers.clearSpeakStringSink then
+    if helpers.clearSpeakStringSink and not (messageKey and P.conditionalSpeech
+        and P.conditionalSpeech.modes[messageKey] == "managed") then
         helpers.clearSpeakStringSink(messageKey)
     end
 end
 
+function P.clearTakeoffReadinessOngoingAdvice()
+    local keys = P.takeoffReadinessGuard and P.takeoffReadinessGuard.SPEECH_KEYS or nil
+    if not keys then
+        return
+    end
+    P.clearYalQueuedSpeech(keys.trim)
+    P.clearYalQueuedSpeech(keys.mcp_speed)
+    P.clearYalQueuedSpeech(keys.mcp_heading)
+end
+
 --------------------------------------------------------------------------------------------------------------
-function P.commandtableentry(state, text, speechKey, speechPolicy)
+function P.commandtableentry(state, text, speechKey, speechPolicy, conditional, procedureStatus)
+    if P.speechProbeActive then return end
+    if state == def.TEXT and P.procedureSpeechContext and not conditional and not procedureStatus then
+        return P.queueProcedureContent(state, text, speechKey)
+    end
 
     local index = 1
     local duplicateentryfound = false
@@ -3844,8 +5020,10 @@ function P.commandtableentry(state, text, speechKey, speechPolicy)
     if (state ~= def.COMMAND) then
         while (index <= #P.commandtable) do
             if (P.commandtable[index][1] == state)
-                and ((P.commandtable[index][2] == text)
-                    or (effectiveSpeechKey ~= nil and P.commandtable[index][3] == effectiveSpeechKey)) then
+                and ((P.commandtable[index].conditional ~= nil) == (conditional ~= nil))
+                and ((conditional and P.commandtable[index][3] == effectiveSpeechKey)
+                    or (not conditional and ((P.commandtable[index][2] == text)
+                    or (effectiveSpeechKey ~= nil and P.commandtable[index][3] == effectiveSpeechKey)))) then
                 duplicateentryfound = true
                 duplicateindex = index
             end
@@ -3860,10 +5038,12 @@ function P.commandtableentry(state, text, speechKey, speechPolicy)
         P.commandtable[newentryindex][2] = text
         P.commandtable[newentryindex][3] = effectiveSpeechKey
         P.commandtable[newentryindex][4] = speechPolicy
+        P.commandtable[newentryindex].conditional = conditional
     elseif duplicateindex ~= nil then
         P.commandtable[duplicateindex][2] = text
         if effectiveSpeechKey ~= nil then P.commandtable[duplicateindex][3] = effectiveSpeechKey end
         if speechPolicy ~= nil then P.commandtable[duplicateindex][4] = speechPolicy end
+        P.commandtable[duplicateindex].conditional = conditional
     end
 
 end
@@ -4287,7 +5467,7 @@ end
 function P.abortprocedure()
     local loop, loopIndex = P.findMostRecentLoop()
     if loop then
-        P.clearYalQueuedSpeech()
+        P.clearProcedureQueuedSpeech(loop, "family")
         P.stopChildProceduresForParent(loopIndex, loop.lock, false)
         P.stopParentProcedureForChild(loopIndex, loop, false)
         loop.procedureabort = true
@@ -4313,7 +5493,14 @@ sasl.registerCommandHandler(my_command_abortprocedure, 0, P.abortprocedure_)
 function P.skipprocedure()
     local loop, loopIndex = P.findMostRecentLoop()
     if loop then
-        P.clearYalQueuedSpeech()
+        local skipsDepartureNav = (loop.lock == def.DEPARTURENAVPROCEDURE
+            and loop.parentProcId ~= def.COCKPITINITPROCEDURE)
+            or loop.lock == def.BEFORETAXIPROCEDURE
+        if skipsDepartureNav and P.configvalues
+            and P.configvalues[def.CONFIGDEPARTURENAVSETUP] == def.ON then
+            P.completeDepartureNavEvaluation(P.getDepartureNavSignature())
+        end
+        P.clearProcedureQueuedSpeech(loop, "family")
         P.stopChildProceduresForParent(loopIndex, loop.lock, true)
         P.stopParentProcedureForChild(loopIndex, loop, true)
         loop.procedureabort = true
@@ -4339,7 +5526,7 @@ sasl.registerCommandHandler(my_command_skipprocedure, 0, P.skipprocedure_)
 function P.skipprocedurestep()
     local loop = P.findMostRecentLoop()
     if loop then
-        P.clearYalQueuedSpeech()
+        P.clearProcedureQueuedSpeech(loop, "step")
         loop.procedureskipstep = true
         loop.procedureabort = false
         P.forceImmediateCycle = true
@@ -4512,7 +5699,8 @@ local function get_metar_qnh_hpa_for_icao(metar, icao)
     return tonumber(metar.decodedmetar.pressure.qnh_hpa)
 end
 
-function P.getlocalqnh(deparr)
+function P.getlocalqnh(deparr, readOnly)
+    readOnly = readOnly or P.speechProbeActive
 
     local region_pas = get(P.baroregionpas)
     local localqnhraw = region_pas and (region_pas / 100) or nil
@@ -4556,7 +5744,13 @@ function P.getlocalqnh(deparr)
     end
 
     local localqnhpas = nil
-    if (deparr == def.DEPARTURE) then
+    if readOnly and deparr == def.DEPARTURE then
+        localqnhpas = stabilize_qnh_hpa(localqnhraw,
+            P.lastQnhSourceKeyDep == qnh_source_key and P.lastQnhHpaDep or nil)
+    elseif readOnly and deparr == def.ARRIVAL then
+        localqnhpas = stabilize_qnh_hpa(localqnhraw,
+            P.lastQnhSourceKeyArr == qnh_source_key and P.lastQnhHpaArr or nil)
+    elseif (deparr == def.DEPARTURE) then
         if P.lastQnhSourceKeyDep ~= qnh_source_key then
             P.lastQnhHpaDep = nil
             P.lastQnhSourceKeyDep = qnh_source_key
@@ -4576,13 +5770,13 @@ function P.getlocalqnh(deparr)
 
     local localqnhinch = localqnhpas and helpers.convertpressure(localqnhpas) or nil
 
-    if deparr == def.DEPARTURE then
+    if not readOnly and deparr == def.DEPARTURE then
         if P.lastQnhSourceDep ~= qnh_source_key then
             P.lastQnhSourceDep = qnh_source_key
             local sourceIcao = string.match(qnh_source_key, ":(.+)$")
             helpers.logInfoTS("QNH source DEP: " .. tostring(qnh_source) .. (sourceIcao and (" " .. sourceIcao) or ""))
         end
-    elseif deparr == def.ARRIVAL then
+    elseif not readOnly and deparr == def.ARRIVAL then
         if P.lastQnhSourceArr ~= qnh_source_key then
             P.lastQnhSourceArr = qnh_source_key
             local sourceIcao = string.match(qnh_source_key, ":(.+)$")
@@ -4590,7 +5784,7 @@ function P.getlocalqnh(deparr)
         end
     end
 
-    sasl.logDebug("GETLOCALQNH: INCH " .. tostring(localqnhinch) .. " PAS " .. tostring(localqnhpas))
+    if not readOnly then sasl.logDebug("GETLOCALQNH: INCH " .. tostring(localqnhinch) .. " PAS " .. tostring(localqnhpas)) end
 
     return localqnhinch, localqnhpas
 end
@@ -4830,6 +6024,17 @@ function P.canTriggerProcedureForCycle(procedureKey)
 end
 
 --------------------------------------------------------------------------------------------------------------
+function P.acceptPostLandingProcedureState(procedureKey)
+    if not P.airgroundsensor or get(P.airgroundsensor) ~= def.ON
+        or not P.battery or get(P.battery) ~= def.ON then return end
+    local target = procedureKey == def.AFTERLANDINGPROCEDURE and def.FLIGHTSTATETAXITOGATE
+        or procedureKey == def.ATPARKINGPOSITIONPROCEDURE and def.FLIGHTSTATESHUTDOWN or nil
+    if not target or P.flightstate < def.FLIGHTSTATEAPPROACH or P.flightstate >= target then return end
+    P.updateAutoUnicomArrivalContext()
+    P.flightstate = target
+    set(P.flightstatedr, target)
+end
+
 function P.triggerprocedure(procedureKey, isManual, parentLoopIndex, parentProcId)
     isManual = isManual or false -- Standardwert, falls isManual nicht übergeben wird
 
@@ -4922,6 +6127,7 @@ function P.triggerprocedure(procedureKey, isManual, parentLoopIndex, parentProcI
         else
             -- Wenn nicht wiederholbar, Überspringen wie bisher
             sasl.logDebug("Auto-trigger skipped for '" .. procedureData.name .. "'. Already set as complete and not repeatable.")
+            P.acceptPostLandingProcedureState(procedureKey)
             return true -- Nicht fehlschlagen, nur nicht erneut triggern
         end
     end
@@ -4948,6 +6154,13 @@ function P.triggerprocedure(procedureKey, isManual, parentLoopIndex, parentProcI
         targetLoopObject.triggeredat = os.time()
         targetLoopObject.parentLoopIndex = parentLoopIndex
         targetLoopObject.parentProcId = parentProcId
+        P.getProcedureSpeechOwner(targetLoopObject)
+        P.acceptPostLandingProcedureState(procedureKey)
+
+        if procedureKey == def.BEFORETAXIPROCEDURE
+            or procedureKey == def.BEFORETAKEOFFPROCEDURE then
+            P.clearTakeoffReadinessOngoingAdvice()
+        end
 
         sasl.logDebug("Loop " .. loopIndex .. " state explicitly reset upon trigger.")
 
@@ -5134,7 +6347,7 @@ function P.refuelAircraft(totalFuelLbs)
 end
 
 --------------------------------------------------------------------------------------------------------------
-function P.getAircraftRunwayGeometry(runwayType, distMeters, headingLimit)
+function P.getAircraftRunwayGeometry(runwayType, distMeters, headingLimit, runwayOverride)
     headingLimit = headingLimit or 20 -- Standard-Limit von 20 Grad
     local dist_m = tonumber(distMeters) or 0
     local dist_rad = dist_m / 6371000
@@ -5151,7 +6364,7 @@ function P.getAircraftRunwayGeometry(runwayType, distMeters, headingLimit)
         rwyendlon = runway and runway.end_lon or nil
         runwayHeading = runway and runway.course_deg_mag or nil
     elseif runwayType == def.ARRIVAL then
-        local runway = P.getDestinationRunwayRefdata(true)
+        local runway = runwayOverride or P.getDestinationRunwayRefdata(true)
         rwystartlat = runway and runway.start_lat or nil
         rwystartlon = runway and runway.start_lon or nil
         rwyendlat = runway and runway.end_lat or nil
@@ -5319,6 +6532,31 @@ function P.isArrivalRunwayRadioAltGateOpen(maxThresholdDistanceNm, maxHeadingDif
     end
 
     return true
+end
+
+--------------------------------------------------------------------------------------------------------------
+function P.isArrivalAltitudeGateMet(heightFt, maxThresholdDistanceNm, maxHeadingDiff)
+
+    local destinationAltitude = P.getDestinationAirportElevationFt()
+    destinationAltitude = tonumber(destinationAltitude)
+    if destinationAltitude and destinationAltitude > -1000 and destinationAltitude < math.huge then
+        -- Terrain-relative radio altitude must not override a known field-height gate.
+        local altitude = tonumber(get(P.altitude))
+        return altitude ~= nil and altitude > -math.huge and altitude < math.huge
+            and altitude - destinationAltitude < heightFt
+    end
+
+    local radioAltitude = tonumber(get(P.radioaltitude))
+    return radioAltitude ~= nil and radioAltitude > -math.huge and radioAltitude < heightFt
+        and P.isArrivalRunwayRadioAltGateOpen(maxThresholdDistanceNm, maxHeadingDiff)
+end
+
+function P.isArrivalBelow2500Gate()
+    return P.isArrivalAltitudeGateMet(2500, 8, 60)
+end
+
+function P.isArrivalBelow1000Gate()
+    return P.isArrivalAltitudeGateMet(1000, 4, 40)
 end
 
 --------------------------------------------------------------------------------------------------------------
@@ -5670,7 +6908,7 @@ function P.getTaxiPushbackHint()
     if not P.taxiComponent or not P.taxiComponent.getPushbackHint then
         return nil
     end
-    if P.taxiComponent.updateTaxiState then
+    if not P.speechProbeActive and P.taxiComponent.updateTaxiState then
         P.taxiComponent:updateTaxiState()
     end
     return P.taxiComponent:getPushbackHint()
@@ -5680,7 +6918,7 @@ function P.getTaxiPushbackDecision()
     if not P.taxiComponent or not P.taxiComponent.getPushbackDecision then
         return nil
     end
-    if P.taxiComponent.updateTaxiState then
+    if not P.speechProbeActive and P.taxiComponent.updateTaxiState then
         P.taxiComponent:updateTaxiState()
     end
     return P.taxiComponent:getPushbackDecision()
@@ -6211,6 +7449,75 @@ local my_command_toggleprobeheat = sasl.createCommand(def.APPNAMEPREFIX .. "/tog
 sasl.registerCommandHandler(my_command_toggleprobeheat, 0, P.toggleprobeheat_)
 
 --------------------------------------------------------------------------------------------------------------
+function P.isAntiIceSpeechQuiet()
+    if P.isAutoUnicomGoAroundActive() then return false end
+    if get(P.airgroundsensor) == def.ON then
+        -- Accepted After Landing starts advance this existing state to TAXITOGATE.
+        return P.flightstate == def.FLIGHTSTATEAPPROACH
+    end
+    if P.flightstate ~= def.FLIGHTSTATEAPPROACH then return false end
+    local ra = tonumber(get(P.radioaltitude))
+    return (P.antiIceFinalQuiet == true or (ra ~= nil and ra >= 0 and ra <= 1000))
+end
+
+function P.queueAntiIceStatus(text, key)
+    if P.isAntiIceSpeechQuiet() then return end
+    local ground = get(P.airgroundsensor)
+    P.queueConditionalSpeech(key, text, function()
+        return get(P.airgroundsensor) == ground and not P.isAntiIceSpeechQuiet()
+    end, "voice")
+end
+
+function P.setEngineAntiIce(state)
+    local changed = false
+    if state == def.ON then
+        if get(P.eng1heatpos) == def.OFF then
+            helpers.command_once("laminar/B738/toggle_switch/eng1_heat")
+            changed = true
+        end
+        if get(P.eng2heatpos) == def.OFF then
+            helpers.command_once("laminar/B738/toggle_switch/eng2_heat")
+            changed = true
+        end
+    elseif state == def.OFF then
+        if get(P.eng1heatpos) == def.ON then
+            helpers.command_once("laminar/B738/toggle_switch/eng1_heat")
+            changed = true
+        end
+        if get(P.eng2heatpos) == def.ON then
+            helpers.command_once("laminar/B738/toggle_switch/eng2_heat")
+            changed = true
+        end
+    end
+
+    if changed then
+        local text = state == def.ON and "Engine Anti Ice On" or "Engine Anti Ice Off"
+        local key = state == def.ON and "status:anti_ice:engine:on" or "status:anti_ice:engine:off"
+        P.queueAntiIceStatus(text, key)
+    end
+    return changed
+end
+
+--------------------------------------------------------------------------------------------------------------
+function P.setWingAntiIce(state)
+    local changed = false
+    if state == def.ON and get(P.wingheatpos) == def.OFF then
+        helpers.command_once("laminar/B738/toggle_switch/wing_heat")
+        changed = true
+    elseif state == def.OFF and get(P.wingheatpos) == def.ON then
+        helpers.command_once("laminar/B738/toggle_switch/wing_heat")
+        changed = true
+    end
+
+    if changed then
+        local text = state == def.ON and "Wing Anti Ice On" or "Wing Anti Ice Off"
+        local key = state == def.ON and "status:anti_ice:wing:on" or "status:anti_ice:wing:off"
+        P.queueAntiIceStatus(text, key)
+    end
+    return changed
+end
+
+--------------------------------------------------------------------------------------------------------------
 function P.iceprotection(state)
 
     local set = 0
@@ -6268,9 +7575,9 @@ function P.iceprotection(state)
     end
 
     if (set == 1) then
-        P.commandtableentry(def.TEXT, "Wing and Engine Anti Ice On")
+        P.queueAntiIceStatus("Wing and Engine Anti Ice On", "status:anti_ice:combined")
     elseif (set == 2) then
-        P.commandtableentry(def.TEXT, "Wing and Engine Anti Ice Off")
+        P.queueAntiIceStatus("Wing and Engine Anti Ice Off", "status:anti_ice:combined")
     end
 
     return true
@@ -6286,6 +7593,328 @@ end
 
 local my_command_iceprotection = sasl.createCommand(def.APPNAMEPREFIX .. "/iceprotection", "Toggle Ice Protection")
 sasl.registerCommandHandler(my_command_iceprotection, 0, P.iceprotection_)
+
+function P.resetAntiIceAdviceState(system)
+    local state = P.antiIceAdviceState and P.antiIceAdviceState[system]
+    if not state then return end
+    resetVoiceAdviceRepeatState(state)
+    state.lastAt = nil
+end
+
+function P.clearAntiIceSpeech(system)
+    P.clearYalQueuedSpeech("advice:anti_ice:" .. system)
+    P.clearYalQueuedSpeech("advice:anti_ice:" .. system .. ":on")
+    P.clearYalQueuedSpeech("advice:anti_ice:" .. system .. ":off")
+    P.clearYalQueuedSpeech("status:anti_ice:" .. system .. ":on")
+    P.clearYalQueuedSpeech("status:anti_ice:" .. system .. ":off")
+    P.resetAntiIceAdviceState(system)
+end
+
+function P.queueAntiIceAdvice(system, stateName, text, now)
+    local state = P.antiIceAdviceState and P.antiIceAdviceState[system]
+    if not state then return end
+    local key = "advice:anti_ice:" .. system .. ":" .. stateName
+    local result = P.antiIceSpeechResult or {}
+    local clearOff = stateName == "off" and (system == "engine" and result.engine_reason == "icing-conditions-clear"
+        or system == "wing" and (result.wing_reason == "wing-anti-ice-clear" or result.wing_reason == "on-ground"))
+    if clearOff then
+        if state.clearReported then return end
+        key = key .. ":clear"
+    end
+    if state.key == key and state.lastAt and (now - state.lastAt) < 30 then return end
+    local shouldQueue = shouldQueueStandaloneVoiceAdvice(state, key, text)
+    state.lastAt = now
+    if shouldQueue then
+        local queued = P.queueOngoingAdvice("anti_ice", text, {
+            system = system, demand = stateName == "on",
+            ground = get(P.airgroundsensor),
+            reason = result[system .. "_reason"]
+        }, "advice:anti_ice:" .. system, "advice")
+        if queued and clearOff then state.clearReported = true end
+    end
+end
+
+function P.antiIceEngineAdvice(demand, reason)
+    if demand == true then
+        return "Icing conditions. Set engine anti ice on."
+    end
+    if reason == "tat-above-10" then
+        return "T A T above 10 degrees. Set engine anti ice off."
+    elseif reason == "oat-above-10" then
+        return "Outside air temperature above 10 degrees. Set engine anti ice off."
+    elseif reason == "sat-below-minus-40" then
+        return "Static air temperature below minus 40 degrees in climb or cruise. Set engine anti ice off."
+    end
+    return "Icing conditions clear. Set engine anti ice off."
+end
+
+function P.antiIceWingAdvice(demand, reason)
+    if demand == true then
+        return "Structural icing detected. Set wing anti ice on."
+    end
+    if reason == "tat-above-10" then
+        return "T A T above 10 degrees. Set wing anti ice off."
+    elseif reason == "altitude-above-fl350" then
+        return "Above flight level 350. Set wing anti ice off."
+    elseif reason == "below-400-feet-agl" then
+        return "Below 400 feet. Set wing anti ice off."
+    elseif reason == "on-ground" then
+        return "Set wing anti ice off."
+    end
+    return "Wing ice cleared. Set wing anti ice off."
+end
+
+function P.antiIceWingInhibitAdvice(reason)
+    if reason == "tat-above-10" then
+        return "Structural icing detected with T A T above 10 degrees. Leave icing conditions."
+    elseif reason == "below-400-feet-agl" then
+        return "Structural icing detected below 400 feet. Wing anti ice is inhibited."
+    end
+    return "Structural icing detected above flight level 350. Leave icing conditions."
+end
+
+function P.antiIceCommandAllowed(lastCommandAt, now)
+    return lastCommandAt == nil or (now - lastCommandAt) >= 6
+end
+
+function P.shouldKeepGroundAntiIceOn(wx, temperature)
+    local active = P.configvalues[def.CONFIGAUTOANTIICE] == def.ON
+        and (P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON or P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON)
+    if active and get(P.airgroundsensor) == def.ON and P.antiIceRuntime
+        and P.antiIceRuntime.context_active and P.antiIceRuntime.airborne == false then
+        return P.antiIceRuntime.engine_demand ~= false
+    end
+    return helpers.isGroundIcingCondition(wx, temperature)
+end
+
+function P.updateAntiIce()
+    local automatic = P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON
+        and P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON
+    local adviceOnly = P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON
+    local enabled = P.configvalues[def.CONFIGAUTOANTIICE] == def.ON and (automatic or adviceOnly)
+    local airborne = get(P.airgroundsensor) == def.OFF
+    local now = tonumber(get(P.totalflighttimesec)) or 0
+    local mode = enabled and (adviceOnly and "advice" or "auto") or "off"
+    if P.antiIceMode ~= nil and P.antiIceMode ~= mode then
+        P.clearAntiIceSpeech("engine")
+        P.clearAntiIceSpeech("wing")
+        P.clearYalQueuedSpeech("status:anti_ice:combined")
+    end
+    P.antiIceMode = mode
+    local cloudCoverage = {
+        get(P.aircraftcloudcoverage1), get(P.aircraftcloudcoverage2), get(P.aircraftcloudcoverage3)
+    }
+    local cloudBases = {
+        get(P.aircraftcloudbase1), get(P.aircraftcloudbase2), get(P.aircraftcloudbase3)
+    }
+    local cloudTops = {
+        get(P.aircraftcloudtop1), get(P.aircraftcloudtop2), get(P.aircraftcloudtop3)
+    }
+    local inCloudLayer = P.antiIceLogic.isInCloudLayer(
+        get(P.elevation), cloudCoverage, cloudBases, cloudTops
+    )
+    local yalClimbOrCruise = P.flightstate == def.FLIGHTSTATEINITIALCLIMB
+        or P.flightstate == def.FLIGHTSTATECLIMB
+        or P.flightstate == def.FLIGHTSTATECRUISE
+    local fmsPhase = tonumber(get(P.fmsflightphase))
+    local fmsClimbOrCruise = fmsPhase == def.FMSFLIGHTPHASE_CLIMB
+        or fmsPhase == def.FMSFLIGHTPHASE_CRUISE
+        or fmsPhase == def.FMSFLIGHTPHASE_CRZ_CLB
+    local climbOrCruise = yalClimbOrCruise and fmsClimbOrCruise
+    local precipitation = tonumber(get(P.aircraftprecipitation)) or 0
+    local snow = tonumber(get(P.aircraftsnow)) or 0
+    local hail = tonumber(get(P.aircrafthail)) or 0
+    local visibility = tonumber(get(P.aircraftvisibilitysm))
+    local heightAgl = tonumber(get(P.radioaltitude))
+    local iceLeft = tonumber(get(P.frameice)) or 0
+    local iceRight = tonumber(get(P.frameice2)) or 0
+    local iceDelta = tonumber(get(P.icedelta)) or 0
+    if P.antiIceWeatherProfileAt == nil or now < P.antiIceWeatherProfileAt
+        or (now - P.antiIceWeatherProfileAt) >= P.antiIceLogic.LOOKAHEAD_REFRESH_SEC then
+        P.antiIceWeatherProfileAt = now
+        P.antiIceTemperatureAltitudes = {}
+        P.antiIceTemperaturesAloft = {}
+        for index = 1, 13 do
+            local altitudeRef = P.antiIceTemperatureAltitudeRefs[index]
+            local temperatureRef = P.antiIceTemperatureAloftRefs[index]
+            P.antiIceTemperatureAltitudes[index] = altitudeRef and get(altitudeRef) or nil
+            P.antiIceTemperaturesAloft[index] = temperatureRef and get(temperatureRef) or nil
+        end
+    end
+    local temperatureAltitudes = P.antiIceTemperatureAltitudes or {}
+    local temperaturesAloft = P.antiIceTemperaturesAloft or {}
+
+    local result
+    P.antiIceRuntime, result = P.antiIceLogic.update(P.antiIceRuntime, {
+        now = now,
+        enabled = enabled,
+        airborne = airborne,
+        engines_running = airborne or P.enginesrunning(),
+        engine_switches_on = get(P.eng1heatpos) == def.ON and get(P.eng2heatpos) == def.ON,
+        wing_switch_on = get(P.wingheatpos) == def.ON,
+        tat_c = get(P.tatdegc),
+        sat_c = get(P.satdegc),
+        climb_or_cruise = climbOrCruise,
+        climbing = P.flightstate == def.FLIGHTSTATEINITIALCLIMB or P.flightstate == def.FLIGHTSTATECLIMB
+            or fmsPhase == def.FMSFLIGHTPHASE_CRZ_CLB,
+        precipitation_ratio = precipitation,
+        snow_ratio = snow,
+        hail_ratio = hail,
+        visibility_sm = visibility,
+        height_agl_ft = heightAgl,
+        in_cloud_layer = inCloudLayer,
+        elevation_m = get(P.elevation),
+        vertical_speed_fpm = get(P.verticalspeed),
+        cloud_coverage = cloudCoverage,
+        cloud_bases_m = cloudBases,
+        cloud_tops_m = cloudTops,
+        temperature_altitudes_m = temperatureAltitudes,
+        temperatures_aloft_c = temperaturesAloft,
+        frame_ice_left = iceLeft,
+        frame_ice_right = iceRight,
+        ice_delta = iceDelta,
+        pressure_altitude_ft = get(P.pressurealtitudeft)
+    })
+
+    P.antiIceSpeechResult = result
+    for _, system in ipairs({ "engine", "wing" }) do
+        local advice = P.antiIceAdviceState and P.antiIceAdviceState[system]
+        if advice and (result.reset or result[system .. "_changed"] and result[system .. "_demand"] == true) then
+            advice.clearReported = nil
+        end
+    end
+    local quiet = P.isAntiIceSpeechQuiet()
+    if quiet and not P.antiIceFinalQuiet then
+        P.clearAntiIceSpeech("engine")
+        P.clearAntiIceSpeech("wing")
+        P.clearYalQueuedSpeech("caution:anti_ice:wing:inhibited")
+        P.clearYalQueuedSpeech("status:anti_ice:combined")
+    end
+    P.antiIceFinalQuiet = quiet
+    if result.reset then
+        P.clearAntiIceSpeech("engine")
+        P.clearAntiIceSpeech("wing")
+        P.clearYalQueuedSpeech("caution:anti_ice:wing:high_altitude")
+        P.clearYalQueuedSpeech("caution:anti_ice:wing:inhibited")
+        P.clearYalQueuedSpeech("status:anti_ice:combined")
+        P.antiIceLastEngineCommandAt = nil
+        P.antiIceLastWingCommandAt = nil
+        P.antiIceWingInhibitWarnedReason = nil
+        return
+    end
+    if not enabled or not P.antiIceRuntime.context_active then return end
+    if result.wing_reset then
+        P.clearAntiIceSpeech("wing")
+        P.clearYalQueuedSpeech("caution:anti_ice:wing:high_altitude")
+        P.clearYalQueuedSpeech("caution:anti_ice:wing:inhibited")
+        P.antiIceLastWingCommandAt = nil
+        P.antiIceWingInhibitWarnedReason = nil
+    end
+
+    if result.engine_changed then
+        P.clearAntiIceSpeech("engine")
+        P.antiIceLastEngineCommandAt = nil
+    end
+    if result.engine_changed or result.engine_reason_changed then
+        local lookahead = result.lookahead or {}
+        helpers.logInfoTS(string.format(
+            "AntiIce engine demand=%s reason=%s airborne=%s yalState=%s fmsPhase=%s climbCruise=%s vvi=%.0f TAT=%.1f displayEngineTemp=%s SAT=%.1f moisture=%s source=%s visSM=%.2f cloud=%s aglFt=%.0f precip=%.4f snow=%.4f hail=%.4f iceL=%.4f iceR=%.4f iceDelta=%.7f lookahead=%s laReason=%s layer=%s corridor=%s entrySec=%.0f exitSec=%.0f durationSec=%.0f forecastTAT=%.1f..%.1f thermalEntrySec=%.0f thermalExitSec=%.0f thermalDurationSec=%.0f thermalTAT=%.1f..%.1f coverage=%.2f/%.2f/%.2f baseM=%.0f/%.0f/%.0f topM=%.0f/%.0f/%.0f",
+            tostring(result.engine_demand), tostring(result.engine_reason),
+            tostring(airborne),
+            tostring(P.flightstate), tostring(fmsPhase), tostring(climbOrCruise),
+            tonumber(get(P.verticalspeed)) or 0,
+            tonumber(get(P.tatdegc)) or 0, tostring(result.displayed_tat_c),
+            tonumber(get(P.satdegc)) or 0,
+            tostring(result.moisture_active), tostring(result.moisture_reason),
+            visibility or -1, tostring(inCloudLayer), heightAgl or -1,
+            precipitation, snow, hail, iceLeft, iceRight, iceDelta,
+            tostring(lookahead.valid), tostring(lookahead.reason),
+            tostring(lookahead.current_layer_id), tostring(lookahead.corridor_layer_id),
+            tonumber(lookahead.entry_sec) or -1, tonumber(lookahead.exit_sec) or -1,
+            tonumber(lookahead.qualifying_duration_sec) or 0,
+            tonumber(lookahead.projected_tat_min_c) or -999,
+            tonumber(lookahead.projected_tat_max_c) or -999,
+            tonumber(lookahead.thermal_entry_sec) or -1,
+            tonumber(lookahead.thermal_exit_sec) or -1,
+            tonumber(lookahead.thermal_duration_sec) or 0,
+            tonumber(lookahead.thermal_tat_min_c) or -999,
+            tonumber(lookahead.thermal_tat_max_c) or -999,
+            tonumber(cloudCoverage[1]) or 0, tonumber(cloudCoverage[2]) or 0,
+            tonumber(cloudCoverage[3]) or 0,
+            tonumber(cloudBases[1]) or 0, tonumber(cloudBases[2]) or 0,
+            tonumber(cloudBases[3]) or 0,
+            tonumber(cloudTops[1]) or 0, tonumber(cloudTops[2]) or 0,
+            tonumber(cloudTops[3]) or 0
+        ))
+    end
+    if result.wing_changed then
+        P.clearAntiIceSpeech("wing")
+        P.antiIceLastWingCommandAt = nil
+        helpers.logInfoTS(string.format(
+            "AntiIce wing demand=%s reason=%s iceL=%.4f iceR=%.4f iceDelta=%.7f pressureAlt=%.0f TAT=%.1f structural=%s",
+            tostring(result.wing_demand), tostring(result.wing_reason),
+            iceLeft, iceRight, iceDelta, tonumber(get(P.pressurealtitudeft)) or 0,
+            tonumber(get(P.tatdegc)) or 0, tostring(result.structural_active)
+        ))
+    end
+
+    local engineMismatch = result.engine_demand == true
+        and (get(P.eng1heatpos) == def.OFF or get(P.eng2heatpos) == def.OFF)
+        or result.engine_demand == false
+        and (get(P.eng1heatpos) == def.ON or get(P.eng2heatpos) == def.ON)
+    local wingMismatch = result.wing_demand == true and get(P.wingheatpos) == def.OFF
+        or result.wing_demand == false and get(P.wingheatpos) == def.ON
+
+    if automatic and not quiet then
+        if engineMismatch and P.antiIceCommandAllowed(P.antiIceLastEngineCommandAt, now) then
+            if P.setEngineAntiIce(result.engine_demand and def.ON or def.OFF) then
+                P.antiIceLastEngineCommandAt = now
+            end
+        elseif not engineMismatch then
+            P.antiIceLastEngineCommandAt = nil
+        end
+        if wingMismatch and P.antiIceCommandAllowed(P.antiIceLastWingCommandAt, now) then
+            if P.setWingAntiIce(result.wing_demand and def.ON or def.OFF) then
+                P.antiIceLastWingCommandAt = now
+            end
+        elseif not wingMismatch then
+            P.antiIceLastWingCommandAt = nil
+        end
+    elseif adviceOnly and not quiet then
+        if engineMismatch and not result.defer_engine_off_advice then
+            P.queueAntiIceAdvice("engine", result.engine_demand and "on" or "off",
+                P.antiIceEngineAdvice(result.engine_demand, result.engine_reason), now)
+        else
+            if P.antiIceAdviceState.engine.key ~= nil then
+                P.clearAntiIceSpeech("engine")
+            else
+                P.resetAntiIceAdviceState("engine")
+            end
+        end
+        if wingMismatch then
+            P.queueAntiIceAdvice("wing", result.wing_demand and "on" or "off",
+                P.antiIceWingAdvice(result.wing_demand, result.wing_reason), now)
+        else
+            if P.antiIceAdviceState.wing.key ~= nil then
+                P.clearAntiIceSpeech("wing")
+            else
+                P.resetAntiIceAdviceState("wing")
+            end
+        end
+    end
+
+    if not quiet and result.wing_ice_inhibited
+        and P.antiIceWingInhibitWarnedReason ~= result.wing_inhibit_reason then
+        P.clearYalQueuedSpeech("caution:anti_ice:wing:inhibited")
+        P.antiIceWingInhibitWarnedReason = result.wing_inhibit_reason
+        P.queueOngoingAdvice("wing_inhibit",
+            P.antiIceWingInhibitAdvice(result.wing_inhibit_reason),
+            { reason = result.wing_inhibit_reason }, "caution:anti_ice:wing:inhibited")
+    elseif not result.wing_ice_inhibited and P.antiIceWingInhibitWarnedReason ~= nil then
+        P.antiIceWingInhibitWarnedReason = nil
+        P.clearYalQueuedSpeech("caution:anti_ice:wing:inhibited")
+    end
+end
 
  --------------------------------------------------------------------------------------------------------------
 function P.setcockpitlights()
@@ -6407,23 +8036,8 @@ local my_command_togglevoicereadback = sasl.createCommand(def.APPNAMEPREFIX .. "
 sasl.registerCommandHandler(my_command_togglevoicereadback, 0, P.togglevoicereadback_)
 
 function P.flapsuphandling()
-    local current_speed = get(P.airspeed)
     local current_flaps = get(P.flapleverpos)
-    local speed_buffer = 3
-
-    local target_flaps = current_flaps
-
-    if current_speed > (get(P.flapsupspeed) + speed_buffer) then
-        target_flaps = def.FLAPSUP
-    elseif current_speed > (get(P.flaps1speed) + speed_buffer) then
-        target_flaps = def.FLAPS1
-    elseif current_speed > (get(P.flaps5speed) + speed_buffer) then
-        target_flaps = def.FLAPS5
-    elseif current_speed > (get(P.flaps10speed) + speed_buffer) then
-        target_flaps = def.FLAPS10
-    elseif current_speed > (get(P.flaps15speed) + speed_buffer) then
-        target_flaps = def.FLAPS15
-    end
+    local target_flaps = P.getFlapsHandlingTarget("up")
 
     if current_flaps > target_flaps then
         local command_map = {
@@ -6444,7 +8058,7 @@ function P.flapsuphandling()
         if P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON then
             local adviceText = text_map[target_flaps]
             if adviceText then
-                P.commandtableentry(def.TEXT, adviceText)
+                P.queueOngoingAdvice("flaps", adviceText, { direction = "up", target = target_flaps }, "advice:flaps:up", "advice")
             end
         else
             local cmd = command_map[target_flaps]
@@ -6489,30 +8103,8 @@ end
 
 --------------------------------------------------------------------------------------------------------------
 function P.flapsdownhandling()
-    local current_speed = get(P.airspeed)
     local current_flaps = get(P.flapleverpos)
-    local speed_buffer = 5
-
-    local target_flaps = current_flaps
-
-    if current_speed < (get(P.flapsupspeed) - speed_buffer) then
-        target_flaps = def.FLAPS1
-    end
-    if current_speed < (get(P.flaps1speed) - speed_buffer) then
-        target_flaps = def.FLAPS5
-    end
-    if current_speed < (get(P.flaps5speed) - speed_buffer) then
-        target_flaps = def.FLAPS10
-    end
-    if current_speed < (get(P.flaps10speed) - speed_buffer) then
-        target_flaps = def.FLAPS15
-    end
-    if current_speed < (get(P.flaps15speed) - speed_buffer) then
-        target_flaps = def.FLAPS25
-    end
-    if current_speed < (get(P.flaps25speed) - speed_buffer) then
-        target_flaps = def.FLAPS30
-    end
+    local target_flaps = P.getFlapsHandlingTarget("down")
 
     if current_flaps < target_flaps then
         local command_map = {
@@ -6533,7 +8125,7 @@ function P.flapsdownhandling()
         }
 
         if P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON then
-            P.commandtableentry(def.TEXT, text_map[target_flaps])
+            P.queueOngoingAdvice("flaps", text_map[target_flaps], { direction = "down", target = target_flaps }, "advice:flaps:down", "advice")
         else
             local cmd = command_map[target_flaps]
             if cmd then
@@ -6912,34 +8504,113 @@ function P.enginesrunning(state)
 end
 
 --------------------------------------------------------------------------------------------------------------
+function P.updateApuStartState()
+    if not P.apustarterpos then return end
+    local pos = get(P.apustarterpos)
+    if pos == nil then return end
+    local state = P.apuStartState
+    if not state then
+        state = { position = pos, sawStart = pos == def.STARTERPRESSED, requested = false }
+        P.apuStartState = state
+    end
+
+    if pos == def.STARTEROFF then
+        if state.position ~= def.STARTEROFF then state.readback = "A P U Shutting Down" end
+        state.requested = false
+        state.sawStart = false
+        state.startN1 = nil
+        state.runningUp = false
+        state.runningUpAnnounced = false
+    elseif pos == def.STARTERPRESSED then
+        state.sawStart = true
+    elseif pos == def.STARTERON and state.sawStart then
+        -- START must have been reached and released; ON alone is not a start.
+        if not state.requested then
+            state.readback = "A P U Started"
+            state.startN1 = P.apun1percent and tonumber(get(P.apun1percent)) or nil
+        end
+        state.requested = true
+        state.sawStart = false
+    end
+    state.position = pos
+    if not P.configvalues or P.configvalues[def.CONFIGVOICEREADBACK] ~= def.ON then
+        state.readback = nil
+    end
+end
+
+function P.apuStartCommand_(phase)
+    -- Before END, even commandOnce still exposes the transient START position.
+    P.updateApuStartState()
+    return 1
+end
+
+function P.ensureApuStartCommandHook()
+    if P.apuStartCommandHook then return end
+    local command = sasl.findCommand("laminar/B738/spring_toggle_switch/APU_start_pos_dn")
+    if command then
+        sasl.registerCommandHandler(command, 1, P.apuStartCommand_)
+        P.apuStartCommandHook = command
+    end
+end
+
+function P.apuStartRequested()
+    P.updateApuStartState()
+    return (P.apuStartState and P.apuStartState.requested == true)
+        or P.apurunning() >= def.APUOFFBUS
+end
+
+function P.takeApuStartReadback()
+    P.updateApuStartState()
+    local state = P.apuStartState
+    if not state then return nil end
+    local message = state.readback
+    state.readback = nil
+    return message
+end
+
+function P.takeApuRunupConfirmation()
+    local _, runningUp = P.apurunning()
+    if not runningUp then return nil end
+    local state = P.apuStartState
+    if state.runningUpAnnounced then return nil end
+    state.runningUpAnnounced = true
+    return "A P U Running Up"
+end
+
 function P.apurunning()
-
-    local starter_pos = get(P.apustarterpos)
-    if starter_pos == nil then
-        return def.APUOFF
+    local starter_pos = P.apustarterpos and get(P.apustarterpos) or nil
+    if starter_pos == nil then return def.APUOFF, false end
+    P.updateApuStartState()
+    local state = P.apuStartState
+    if not state or state.position == def.STARTEROFF then
+        return def.APUOFF, false
     end
 
-    if starter_pos == def.STARTEROFF then
-        return def.APUOFF
+    local n1 = P.apun1percent and tonumber(get(P.apun1percent)) or nil
+    if state.requested and n1 then
+        if not state.startN1 then state.startN1 = n1 end
+        -- START/release alone is not physical run-up; require observed rotation increase.
+        if n1 > state.startN1 + 0.5 then state.runningUp = true end
     end
-
+    -- Preserve the electrical-status return for every existing consumer.
+    local runningUp = state.runningUp == true
     local starter_is_engaged = (starter_pos == def.STARTERON) or (starter_pos == def.STARTERPRESSED)
 
     if starter_is_engaged and (get(P.apugenoffbus) == def.OFF) then
         if ((get(P.apupowerbus1) == def.ON) and (get(P.announcsourceoff1) == def.OFF) and (get(P.apupowerbus2) == def.ON) and (get(P.announcsourceoff2) == def.OFF)) then
-            return def.APUONBUS
+            return def.APUONBUS, runningUp
         else
-            return def.APUSTARTED
+            return def.APUSTARTED, runningUp
         end
     elseif starter_is_engaged and (get(P.apugenoffbus) ~= def.OFF) then
         if ((get(P.apupowerbus1) == def.ON) and (get(P.announcsourceoff1) == def.OFF) and (get(P.apupowerbus2) == def.ON) and (get(P.announcsourceoff2) == def.OFF)) then
-            return def.APUONBUS
+            return def.APUONBUS, runningUp
         else
-            return def.APUOFFBUS
+            return def.APUOFFBUS, runningUp
         end
     end
 
-    return def.APUOFF
+    return def.APUOFF, false
 end
 
 --------------------------------------------------------------------------------------------------------------
@@ -7366,6 +9037,24 @@ local my_command_engineinflightrestart = sasl.createCommand(def.APPNAMEPREFIX ..
 sasl.registerCommandHandler(my_command_engineinflightrestart, 0, P.engineinflightrestart_)
 
 --------------------------------------------------------------------------------------------------------------
+function P.isGearFullyRetracted()
+    local tolerance = 0.01
+
+    if not P.lgeardeployed or not P.ngeardeployed or not P.rgeardeployed
+        or not P.nosegeartransit or not P.leftgeartransit or not P.rightgeartransit then
+        return false
+    end
+
+    -- Animation ratios are the physical authority; transit lights add the cockpit indication guard.
+    return (tonumber(get(P.lgeardeployed)) or 1) <= tolerance
+        and (tonumber(get(P.ngeardeployed)) or 1) <= tolerance
+        and (tonumber(get(P.rgeardeployed)) or 1) <= tolerance
+        and (tonumber(get(P.nosegeartransit)) or 1) <= tolerance
+        and (tonumber(get(P.leftgeartransit)) or 1) <= tolerance
+        and (tonumber(get(P.rightgeartransit)) or 1) <= tolerance
+end
+
+--------------------------------------------------------------------------------------------------------------
 function P.isProcedureActiveOrComplete(procedureId)
     for _, loop in ipairs(P.loopStateTables or {}) do
         if loop and loop.lock == procedureId and (tonumber(loop.stepindex) or 0) > 0 then
@@ -7390,7 +9079,22 @@ local function cleanAutoUnicomWaypoint(value)
     return text
 end
 
-local function readAutoUnicomHoldState()
+function P.getAutoUnicomNavigationTarget()
+    local rawIdent = P.fmsfplnnavid and get(P.fmsfplnnavid) or nil
+    if not autoUnicomCore.isVectorLegIdentifier(rawIdent) then
+        return cleanAutoUnicomWaypoint(rawIdent), false, nil
+    end
+
+    local heading = nil
+    local activeLegIndex = P.fmsvnavidx and tonumber(get(P.fmsvnavidx)) or nil
+    if P.fmslegscrsmag and activeLegIndex then
+        local ok, values = pcall(get, P.fmslegscrsmag)
+        if ok then heading = autoUnicomCore.vectorHeadingForIndex(values, activeLegIndex) end
+    end
+    return nil, true, heading
+end
+
+function P.getHoldRuntimeState()
     local api = P.holdRuntime
     if type(api) == "table" and api.api_version and (tonumber(get(api.api_version)) or 0) >= 1 then
         for _ = 1, 3 do
@@ -7438,70 +9142,181 @@ local function readAutoUnicomHoldState()
     }
 end
 
-local function autoUnicomHoldPayload(hold)
+local function autoUnicomHoldPayload(hold, descending)
     return {
         hold_source = hold.source,
         hold_waypoint = hold.waypoint,
         hold_path_type = hold.path_type,
         hold_entry_complete = hold.entry_complete,
-        hold_target_altitude_ft = hold.target_altitude_ft
+        hold_target_altitude_ft = hold.target_altitude_ft,
+        hold_cycle = P.autoUnicomRuntime and P.autoUnicomRuntime.holdCycle or 0,
+        hold_descending = descending == true
     }
 end
 
 local function autoUnicomHoldDescending(hold)
-    if not hold or not hold.active or hold.entry_complete ~= true
-        or not hold.target_altitude_ft then
-        return false
-    end
+    if not hold or not hold.active then return false end
+    if not hold.target_altitude_ft and hold.entry_complete ~= true then return false end
     local altitude = P.altitude_ft and tonumber(get(P.altitude_ft))
         or (P.altitude and tonumber(get(P.altitude)))
     local verticalSpeed = P.verticalspeed and tonumber(get(P.verticalspeed)) or 0
-    return altitude ~= nil
-        and altitude > hold.target_altitude_ft + 100
-        and verticalSpeed < -100
+    return autoUnicomCore.isHoldDescending(altitude, verticalSpeed, hold.target_altitude_ft)
+end
+
+function P.autoUnicomHoldLevelStable(hold)
+    if not hold or hold.entry_complete ~= true then return false end
+    local altitude = P.altitude_ft and tonumber(get(P.altitude_ft))
+        or (P.altitude and tonumber(get(P.altitude)))
+    local verticalSpeed = P.verticalspeed and tonumber(get(P.verticalspeed)) or nil
+    return autoUnicomCore.isHoldLevelStable(altitude, verticalSpeed, hold.target_altitude_ft)
+end
+
+function P.baselineAutoUnicomHoldState(hold)
+    local state = P.autoUnicomRuntime
+    state.holdInitialized = true
+    state.holdCycle = (state.holdCycle or 0) + 1
+    state.holdKey = hold.active and (hold.waypoint .. "|" .. hold.path_type) or nil
+    state.holdPayload = hold.active and autoUnicomHoldPayload(hold) or nil
+    state.holdEntryPending, state.holdEntryObservedAt = false, nil
+    state.holdExitPending = nil
+    local final = hold.active and P.isArrivalFinalEstablished()
+    state.holdApproachReleasedKey = final and state.holdKey or nil
+    state.holdExitSent = final == true
+    state.holdEstablishedSent = hold.active and P.autoUnicomHoldLevelStable(hold) or false
+    state.holdLevelAltitude = state.holdEstablishedSent and tonumber(get(P.altitude_ft)) or nil
+    state.holdEstablishedSince, state.holdDescentSince = nil, nil
+    state.holdDescentSent = hold.active and autoUnicomHoldDescending(hold) or false
+    state.holdDescentTargetAltitude = state.holdDescentSent and hold.target_altitude_ft or nil
+    state.holdApproachBlocked = hold.active == true and state.holdApproachReleasedKey ~= state.holdKey
+end
+
+function P.getAutoUnicomApproachContext()
+    local function read(prop)
+        if not prop then return nil end
+        local ok, value = pcall(get, prop)
+        return ok and value or nil
+    end
+    local context = {
+        approach_id = helpers.forceCleanString(read(P.fmsselectedapp) or ""),
+        arrival_icao = helpers.forceCleanString(read(P.desicao) or ""),
+        -- Keep the FMC identity (including T); radio-text normalization is presentation only.
+        arrival_runway = cleanRefRunway(read(P.desrwy))
+    }
+    local parsed = helpers.parseSelectedApproachId(context.approach_id, context.arrival_runway)
+    context.approach_procedure_type = parsed and parsed.navType or nil
+    context.approach_suffix = parsed and parsed.suffix or nil
+    if P.fmslegsmodactive and (tonumber(read(P.fmslegsmodactive)) or 0) ~= 0 then
+        context.selection_pending = true
+        return context
+    end
+    local snapshot, _, status = refdata.getApproachRefForContext({
+        icao = context.arrival_icao, runway = context.arrival_runway,
+        selectedAppId = context.approach_id, requireCommitted = true
+    })
+    if status == "accepted" and snapshot and snapshot.selected then
+        context.approach_procedure_type = snapshot.procedure_type
+        context.approach_resolved_kind = snapshot.resolved_nav_kind ~= "" and snapshot.resolved_nav_kind or nil
+        context.procedure_class_valid = snapshot.procedure_class_valid
+        context.rnp_ar = snapshot.rnp_ar
+        context.ian_eligible = snapshot.ian_eligible
+        context.scat_available = snapshot.scat_available == true
+    end
+    context.selection_pending = status == "mod_pending"
+    return context
+end
+
+function P.isAutoUnicomGoAroundActive()
+    if P.apgoaround and tonumber(get(P.apgoaround)) == def.ON then return true end
+    if P.fmsflightphase and tonumber(get(P.fmsflightphase)) == def.FMSFLIGHTPHASE_GO_AROUND then return true end
+    for _, loop in ipairs(P.loopStateTables or {}) do
+        if loop.lock == def.GOAROUNDPROCEDURE and (tonumber(loop.stepindex) or 0) > 0
+            and not loop.procedureabort and not loop.procedurenotpossible then return true end
+    end
+    return false
+end
+
+function P.notifyAutoUnicomGoAround()
+    local state = P.autoUnicomRuntime
+    if not state or state.goAroundNotified then return end
+    state.goAroundNotified = true
+    state.goAroundEpoch = (state.goAroundEpoch or 0) + 1
+    state.goAroundObservedAt = os.time()
+    state.goAroundPayload = {
+        go_around_epoch = state.goAroundEpoch,
+        observed_at = state.goAroundObservedAt,
+        arrival_icao = state.arrivalIcao or (P.desicao and get(P.desicao)),
+        arrival_runway = state.arrivalRunway or (P.desrwy and get(P.desrwy))
+    }
+    state.goAroundReportPending = true
+    state.holdInitialized, state.holdExitPending = false, nil
+    state.arrivalEpoch = (state.arrivalEpoch or 0) + 1
+    state.sent["arrival.approach"] = nil
+    state.sent["arrival.on_final"] = nil
+    state.sent["arrival.short_final"] = nil
+    state.finalSince, state.shortFinalSince = nil, nil
+    state.arrivalLanded, state.arrivalRunwaySnapshot = nil, nil
+    -- A second approach is not a second TOD or an old descent-boundary crossing.
+    state.sent["arrival.descent_entry"] = true
+    for _, level in ipairs(AUTO_UNICOM_DESCENT_LEVELS_FT) do
+        state.sent["arrival.descent_level_" .. tostring(level)] = true
+    end
+    P.publishRuntimeEvent("arrival.go_around_started")
+    if P.publishRuntimeEvent("arrival.go_around", state.goAroundPayload) then
+        state.goAroundReportPending = false
+    end
 end
 
 function P.isArrivalFinalEstablished()
-    if not P.isArrivalRunwayRadioAltGateOpen(8, 20, 0.5) then return false end
+    if get(P.airgroundsensor) ~= def.OFF or P.flightstate ~= def.FLIGHTSTATEAPPROACH
+        or P.isAutoUnicomGoAroundActive()
+        or (P.autoUnicomRuntime and P.autoUnicomRuntime.goAroundNotified)
+        or not P.isArrivalRunwayRadioAltGateOpen(8, 20, 0.5) then return false end
 
-    local procedureType = ""
-    local resolvedKind = ""
-    local api = P.approachRef
-    if type(api) == "table" and api.update_seq then
-        local seqBefore = tonumber(get(api.update_seq))
-        if seqBefore and seqBefore % 2 == 0 then
-            procedureType = tostring(get(api.procedure_type) or ""):upper()
-            resolvedKind = tostring(get(api.resolved_nav_kind) or ""):upper()
-            local seqAfter = tonumber(get(api.update_seq))
-            if seqAfter ~= seqBefore or seqAfter % 2 ~= 0 then
-                procedureType = ""
-                resolvedKind = ""
-            end
+    local context = P.getAutoUnicomApproachContext()
+    if context.selection_pending then return false end
+    local kind = context.approach_resolved_kind or context.approach_procedure_type
+    if kind == "LP" or kind == "LPV" or kind == "GLS" or kind == "SCAT-I" then
+        if kind == "SCAT-I" and not context.scat_available then return false end
+        -- Use the routed receiver, which need not be the Captain's tuning panel.
+        local mode = read_optional_number_dataref(P.navmmractmode)
+        if kind == "GLS" or kind == "SCAT-I" then
+            return mode == def.MMRGLS and (read_optional_number_dataref(P.apglsnavcapturedstat) == def.CAPTURED
+                or read_optional_number_dataref(P.apglsloccapturedstat) == def.CAPTURED)
         end
+        if mode == def.MMRLPV and read_optional_number_dataref(P.navmmrtype) == (kind == "LP" and 2 or 1) then
+            return read_optional_number_dataref(P.aplpvnavcapturedstat) == def.CAPTURED
+                or read_optional_number_dataref(P.aplpvloccapturedstat) == def.CAPTURED
+        end
+        return kind == "LP" and mode == def.MMRVOR and read_optional_number_dataref(P.iannotinstalled) == 0
+            and read_optional_number_dataref(P.apfacloccapturedstat) == def.CAPTURED
     end
-
-    local captureRequired = procedureType == "ILS" or procedureType == "LOC"
-        or procedureType == "LDA" or procedureType == "GLS"
-        or resolvedKind == "ILS" or resolvedKind == "IGS" or resolvedKind == "LOC"
-        or resolvedKind == "LOC_GS" or resolvedKind == "LOC-GS" or resolvedKind == "LDA"
-        or resolvedKind == "GLS" or resolvedKind == "LPV" or resolvedKind == "LP"
-    if not captureRequired then return true end
-
-    return (get(P.aploccapturedstat) >= def.CAPTURED)
-        or (get(P.aplpvloccapturedstat) >= def.CAPTURED)
-        or (get(P.apglsloccapturedstat) >= def.CAPTURED)
-        or (get(P.apfacloccapturedstat) >= def.CAPTURED)
+    local modes = {
+        ILS = P.aploccapturedstat, IGS = P.aploccapturedstat, LOC = P.aploccapturedstat,
+        LOC_GS = P.aploccapturedstat, ["LOC-GS"] = P.aploccapturedstat, LDA = P.aploccapturedstat
+    }
+    local capture = modes[kind]
+    if capture then return (tonumber(get(capture)) or 0) >= def.CAPTURED end
+    if kind == "RNAV" then
+        local capabilities = helpers.resolveApproachGuidanceCapabilities({
+            selectedAppId = context.approach_id,
+            runway = context.arrival_runway,
+            navType = context.approach_procedure_type,
+            procedureClassValid = context.procedure_class_valid == true,
+            rnpAr = context.rnp_ar == true,
+            ianEligible = context.ian_eligible == true
+        })
+        if capabilities.expectedLateralMode == "FAC" then
+            return P.apfacloccapturedstat and (tonumber(get(P.apfacloccapturedstat)) or 0) >= def.CAPTURED or false
+        end
+        return true
+    end
+    return kind == "NDB" or kind == "VOR" or kind == "VDM" or context.approach_id == ""
 end
 
 function P.isArrivalShortFinal()
     if get(P.airgroundsensor) ~= def.OFF then return false end
     if P.flightstate ~= def.FLIGHTSTATEAPPROACH then return false end
-    if P.apgoaround and tonumber(get(P.apgoaround)) == def.ON then return false end
-    local phase = tonumber(get(P.fmsflightphase)) or 0
-    if phase ~= def.FMSFLIGHTPHASE_APPROACH
-        and phase ~= def.FMSFLIGHTPHASE_GO_AROUND_ARMED then
-        return false
-    end
+    if P.isAutoUnicomGoAroundActive() then return false end
     local radioAltitude = tonumber(get(P.radioaltitude)) or 0
     if radioAltitude < 50 or radioAltitude > 500 then return false end
     if (tonumber(get(P.verticalspeed)) or 0) > 100 then return false end
@@ -7517,9 +9332,197 @@ function P.updateAutoUnicomArrivalContext()
 
     local icao = helpers.cleanstring(get(P.desicao))
     local runway = helpers.cleanstring(get(P.desrwy))
+    local onGround = get(P.airgroundsensor) == def.ON
+    local landed = onGround and P.flightstate >= def.FLIGHTSTATEAPPROACH
+    if state.arrivalLanded then return end
+    if landed then
+        state.arrivalLanded = true
+        -- Keep the last airborne identity/geometry, even if FMC has already reset.
+        if not state.arrivalIcao and helpers.isvalidicao(icao) and helpers.isvalidrwy(runway) then
+            state.arrivalIcao, state.arrivalRunway = icao, runway
+        end
+        if not state.arrivalRunwaySnapshot and state.arrivalIcao == icao and state.arrivalRunway == runway then
+            state.arrivalRunwaySnapshot = P.getDestinationRunwayRefdata(true)
+        end
+        return
+    end
+    if not onGround and P.getAutoUnicomApproachContext().selection_pending then return end
     if helpers.isvalidicao(icao) and helpers.isvalidrwy(runway) then
+        if state.arrivalIcao ~= icao or state.arrivalRunway ~= runway then
+            state.arrivalRunwaySnapshot = nil
+        end
+        local app = P.fmsselectedapp and helpers.forceCleanString(get(P.fmsselectedapp) or "") or ""
+        local star = P.fmsselectedstar and helpers.forceCleanString(get(P.fmsselectedstar) or "") or ""
+        local key = table.concat({ icao, runway, app, star }, "|")
+        if state.arrivalContextKey and state.arrivalContextKey ~= key then
+            state.arrivalEpoch = (state.arrivalEpoch or 0) + 1
+            state.sent["arrival.approach"] = nil
+            state.sent["arrival.on_final"] = nil
+            state.sent["arrival.short_final"] = nil
+            state.finalSince, state.shortFinalSince = nil, nil
+            P.publishRuntimeEvent("arrival.context_changed")
+        end
+        state.arrivalContextKey = key
         state.arrivalIcao = icao
         state.arrivalRunway = runway
+        local geometry = P.getDestinationRunwayRefdata(true)
+        if geometry and tonumber(geometry.start_lat) and geometry.start_lat ~= 0
+            and tonumber(geometry.end_lat) and geometry.end_lat ~= 0 then
+            local retained = {}
+            for field, value in pairs(geometry) do retained[field] = value end
+            local component = P.taxiComponent
+            retained.width_m = component and component.getAutoUnicomRunwayWidth
+                and component:getAutoUnicomRunwayWidth(icao, runway) or nil
+            state.arrivalRunwaySnapshot = retained
+        end
+    end
+end
+
+function P.getAutoUnicomArrivalRunwayRefdata()
+    local state = P.autoUnicomRuntime
+    if not state or not state.arrivalLanded then return P.getDestinationRunwayRefdata(true) end
+    local runway = state.arrivalRunwaySnapshot
+    if runway and not runway.width_m then
+        local component = P.taxiComponent
+        runway.width_m = component and component.getAutoUnicomRunwayWidth
+            and component:getAutoUnicomRunwayWidth(state.arrivalIcao, state.arrivalRunway) or nil
+    end
+    return runway
+end
+
+function P.isAutoUnicomArrivalRunwayClear()
+    local runway = P.getAutoUnicomArrivalRunwayRefdata()
+    local width = runway and tonumber(runway.width_m)
+    if not width or width <= 0 then return nil end
+    -- Conservative radius covers all supported 737NG variants around the aircraft reference point.
+    local geometry = P.getAircraftRunwayGeometry(def.ARRIVAL, width * 0.5 + 30, 20, runway)
+    if not geometry.valid then return nil end
+    return geometry.is_on_surface == false
+end
+
+function P.updateAutoUnicomDepartureContext()
+    local state = P.autoUnicomRuntime
+    if not state or P.flightstate ~= def.FLIGHTSTATEPREFLIGHT then return end
+    local key = table.concat({ tostring(get(P.depicao) or ""), tostring(get(P.deprwy) or ""),
+        tostring(get(P.fmsselectedsid) or "") }, "|")
+    if state.departureContextKey and state.departureContextKey ~= key then
+        for _, id in ipairs({ "departure.taxi_runway", "departure.hold_short", "departure.backtrack",
+            "departure.lining_up", "departure.lineup_takeoff" }) do state.sent[id] = nil end
+        state.holdShortSince, state.backtrackSince = nil, nil
+        P.publishRuntimeEvent("departure.context_changed")
+    end
+    state.departureContextKey = key
+end
+
+function P.isAutoUnicomEventCurrent(id, snapshot)
+    local state = P.autoUnicomRuntime
+    if not state then return false, "no_runtime" end
+    local ground = get(P.airgroundsensor) == def.ON
+    local gs = math.abs(tonumber(get(P.groundspeed)) or 0)
+    local vs = tonumber(get(P.verticalspeed)) or 0
+    local function result(valid) return valid == true, "operational_condition_changed" end
+    if id:sub(1, 10) == "departure." then
+        if id == "departure.airborne" then
+            return result(not ground and P.flightstate >= def.FLIGHTSTATEINITIALCLIMB
+                and P.flightstate <= def.FLIGHTSTATECLIMB and (tonumber(get(P.radioaltitude)) or 0) > 200)
+        end
+        if id == "departure.on_climb" or id == "departure.climb_resumed"
+            or id:sub(1, 22) == "departure.climb_level_" then
+            return result(not ground and P.flightstate == def.FLIGHTSTATECLIMB
+                and vs >= (id == "departure.climb_resumed" and autoUnicomCore.CLIMB_RESUME_RULES.minClimbVs or -150))
+        end
+        if not ground or P.flightstate ~= def.FLIGHTSTATEPREFLIGHT then return false, "not_departure_ground" end
+        local bpb = P.BPBStarted and tonumber(get(P.BPBStarted)) == def.ON
+            and (not P.BPBOpComplete or tonumber(get(P.BPBOpComplete)) ~= def.ON)
+        local tire = tonumber(get(P.tirespeed)) or 0
+        if id == "departure.flightplan_active" then
+            return result(P.getAutoUnicomFlightPlanContext() ~= nil and not bpb and math.abs(tire) <= 1
+                and gs <= 1 and not P.isProcedureActiveOrComplete(def.BEFORETAXIPROCEDURE))
+        elseif id == "departure.start_push" then
+            return result(bpb or tire < -1)
+        elseif id == "departure.taxi_runway" then
+            return result(not bpb and tire > 1 and gs < 25
+                and P.isProcedureActiveOrComplete(def.BEFORETAXIPROCEDURE)
+                and not P.aircraftonrwy(def.DEPARTURE, 40, 20))
+        elseif id == "departure.lineup_takeoff" then
+            return result(P.isProcedureActiveOrComplete(def.BEFORETAKEOFFPROCEDURE)
+                and P.aircraftonrwy(def.DEPARTURE, 40, 20) and gs >= 25)
+        elseif id == "departure.lining_up" or id == "departure.intersection" then
+            return result(P.isProcedureActiveOrComplete(def.BEFORETAXIPROCEDURE)
+                and P.aircraftonrwy(def.DEPARTURE, 40, 20) and gs < 25)
+        elseif id == "departure.hold_short" or id == "departure.backtrack" then
+            local taxi = P.getAutoUnicomDepartureTaxiState()
+            return result(taxi and taxi.valid and taxi[id == "departure.hold_short" and "hold_short" or "backtrack"])
+        end
+    elseif id == "enroute.in_cruise" then
+        local hold = P.getHoldRuntimeState()
+        return result(not ground and not hold.active and P.flightstate == def.FLIGHTSTATECRUISE
+            and tonumber(get(P.fmsflightphase)) == def.FMSFLIGHTPHASE_CRUISE)
+    elseif id:sub(1, 13) == "enroute.hold_" or id == "enroute.holding" then
+        local hold = P.getHoldRuntimeState()
+        local key = hold.active and (hold.waypoint .. "|" .. hold.path_type) or nil
+        local previous = tostring(snapshot.hold_context_waypoint or snapshot.hold_waypoint or "")
+            .. "|" .. tostring(snapshot.hold_path_type or "")
+        if ground then return false, "hold_no_longer_airborne" end
+        if id == "enroute.hold_exit" then
+            return result(key ~= previous or (key == previous and P.isArrivalFinalEstablished()))
+        end
+        if key ~= previous or not state.holdApproachBlocked then return false, "hold_context_changed" end
+        if snapshot.hold_cycle ~= (state.holdCycle or 0) then return false, "hold_cycle_changed" end
+        if snapshot.hold_target_altitude_ft ~= hold.target_altitude_ft then return false, "hold_target_changed" end
+        if id == "enroute.holding" then return result(P.autoUnicomHoldLevelStable(hold)) end
+        if id == "enroute.hold_descending" then return result(autoUnicomHoldDescending(hold)) end
+        return result(hold.entry_complete ~= true)
+    elseif id:sub(1, 8) == "arrival." then
+        if id == "arrival.go_around" then
+            return result(not ground and state.goAroundNotified
+                and snapshot.go_around_epoch == state.goAroundEpoch)
+        elseif id == "arrival.backtrack" then
+            local taxi = P.getAutoUnicomArrivalTaxiState()
+            return result(ground and taxi and taxi.valid and taxi.backtrack)
+        elseif id == "arrival.runway_vacated" then
+            return result(ground and state.arrivalLanded and P.isAutoUnicomArrivalRunwayClear() == true)
+        elseif id == "arrival.parking_position" then
+            return result(ground and state.arrivalLanded and gs < 1
+                and tonumber(get(P.parkingbrakepos)) == def.ON
+                and P.getAutoUnicomNearestParkingPayload(35) ~= nil)
+        end
+        if id ~= "arrival.runway_crossing" then
+            if ground or P.flightstate ~= def.FLIGHTSTATEAPPROACH or P.isAutoUnicomGoAroundActive()
+                or state.goAroundNotified then
+                return false, "not_arrival_airborne"
+            end
+            if id == "arrival.on_final" then
+                return result(not state.holdApproachBlocked and P.isArrivalFinalEstablished())
+            elseif id == "arrival.short_final" then
+                return result(not state.holdApproachBlocked and P.isArrivalShortFinal())
+            elseif id == "arrival.approach" then
+                return result(not state.holdApproachBlocked and vs <= 150
+                    and (tonumber(get(P.altitude_ft)) or 0) <= 10000)
+            end
+            return result(vs <= 150)
+        end
+    end
+    if id == "departure.runway_crossing" or id == "arrival.runway_crossing" then
+        local crossing = P.getAutoUnicomRunwayCrossingState(id == "departure.runway_crossing" and "departure" or "arrival")
+        return result(ground and crossing and crossing.valid
+            and (crossing.crossing or crossing.on_runway_surface)
+            and autoUnicomCore.normalizeRunway(crossing.runway) == autoUnicomCore.normalizeRunway(snapshot.crossing_runway))
+    end
+    return false, "unknown_runtime_event"
+end
+
+function P.baselineAutoUnicomArrivalGroundState()
+    local state = P.autoUnicomRuntime
+    local clear = P.isAutoUnicomArrivalRunwayClear()
+    state.arrivalGroundBaselinePending = clear == nil
+    if clear == true then
+        state.sent["arrival.runway_vacated"] = true
+        if P.parkingbrakepos and tonumber(get(P.parkingbrakepos)) == def.ON
+            and P.groundspeed and math.abs(tonumber(get(P.groundspeed)) or 0) < 1
+            and P.getAutoUnicomNearestParkingPayload(35) then
+            state.sent["arrival.parking_position"] = true
+        end
     end
 end
 
@@ -7528,12 +9531,16 @@ function P.baselineAutoUnicomRuntimeEvents()
     if not state or not P.airgroundsensor then return end
 
     P.updateAutoUnicomArrivalContext()
+    P.updateAutoUnicomDepartureContext()
     state.sent = {}
+    state.descentEntryObserved = false
+    state.descentFromAltitude, state.descentFromPressureAltitude = nil, nil
     state.finalSince = nil
     state.runwayClearSince = nil
     state.arrivalTaxiEventsInitialized = false
     state.arrivalBacktrackSince = nil
     state.arrivalParkingSince = nil
+    state.arrivalGroundBaselinePending = false
     local preflightPlan = P.getAutoUnicomFlightPlanContext()
     state.preflightPlanInitialized = true
     state.preflightPlanWasActive = preflightPlan ~= nil
@@ -7550,8 +9557,18 @@ function P.baselineAutoUnicomRuntimeEvents()
     state.shortFinalSince = nil
     state.cruiseInitialized = false
     state.cruiseWaypoint = nil
+    state.cruiseVectorActive = false
     state.cruiseLastReportAt = nil
     state.lastFmsPhase = P.fmsflightphase and tonumber(get(P.fmsflightphase)) or nil
+    state.goAroundNotified = get(P.airgroundsensor) == def.OFF and P.isAutoUnicomGoAroundActive()
+    state.goAroundReportPending, state.goAroundObservedAt, state.goAroundPayload = false, nil, nil
+    local mcpAltitude = P.mcpaltitude and tonumber(get(P.mcpaltitude)) or nil
+    if not mcpAltitude or mcpAltitude <= 0 then mcpAltitude = nil end
+    state.climbMcpCandidate = mcpAltitude
+    state.climbMcpCandidateSince = os.time()
+    state.climbMcpStable = mcpAltitude
+    state.climbLevel = nil
+    state.climbResumeLastAt = nil
 
     local onGround = get(P.airgroundsensor) == def.ON
     local altitude = tonumber(get(P.altitude)) or 0
@@ -7572,8 +9589,10 @@ function P.baselineAutoUnicomRuntimeEvents()
         if P.flightstate == def.FLIGHTSTATECRUISE
             and state.lastFmsPhase == def.FMSFLIGHTPHASE_CRUISE then
             state.cruiseInitialized = true
-            state.cruiseWaypoint = P.fmsfplnnavid
-                and cleanAutoUnicomWaypoint(get(P.fmsfplnnavid)) or nil
+            state.cruiseLastReportAt = os.time()
+            local waypoint, vectorActive = P.getAutoUnicomNavigationTarget()
+            state.cruiseWaypoint = waypoint
+            state.cruiseVectorActive = vectorActive
         end
         for _, level in ipairs(AUTO_UNICOM_CLIMB_LEVELS_FT) do
             if altitude >= level then
@@ -7583,13 +9602,12 @@ function P.baselineAutoUnicomRuntimeEvents()
         if P.flightstate >= def.FLIGHTSTATEAPPROACH then
             state.sent["arrival.descent_entry"] = true
             for _, level in ipairs(AUTO_UNICOM_DESCENT_LEVELS_FT) do
+                -- Reload height is not a descent-start level; leave future crossings open.
                 if altitude <= level then
                     state.sent["arrival.descent_level_" .. tostring(level)] = true
                 end
             end
-            local phase = state.lastFmsPhase or 0
-            if altitude <= 10000 and (phase == def.FMSFLIGHTPHASE_APPROACH
-                or phase == def.FMSFLIGHTPHASE_GO_AROUND_ARMED) then
+            if altitude <= 10000 then
                 state.sent["arrival.approach"] = true
             end
             if P.isArrivalFinalEstablished() then
@@ -7613,7 +9631,7 @@ function P.baselineAutoUnicomRuntimeEvents()
                 and (tonumber(get(P.groundspeed)) or 0) >= 25 then
                 state.sent["departure.lineup_takeoff"] = true
             end
-        elseif P.flightstate == def.FLIGHTSTATETAXITOGATE or P.flightstate == def.FLIGHTSTATESHUTDOWN then
+        elseif P.flightstate >= def.FLIGHTSTATEAPPROACH then
             local arrivalTaxiState = P.getAutoUnicomArrivalTaxiState()
             if arrivalTaxiState and arrivalTaxiState.valid == true then
                 state.arrivalTaxiEventsInitialized = true
@@ -7621,25 +9639,11 @@ function P.baselineAutoUnicomRuntimeEvents()
                     state.sent["arrival.backtrack"] = true
                 end
             end
-            if P.isAircraftOnArrivalRunwaySurface(40) == false then
-                state.sent["arrival.runway_vacated"] = true
-                local parkingBrakeSet = P.parkingbrakepos and tonumber(get(P.parkingbrakepos)) == def.ON
-                local groundSpeed = P.groundspeed and math.abs(tonumber(get(P.groundspeed)) or 0) or 0
-                if parkingBrakeSet and groundSpeed < 1 and P.getAutoUnicomNearestParkingPayload(35) then
-                    state.sent["arrival.parking_position"] = true
-                end
-            end
+            P.baselineAutoUnicomArrivalGroundState()
         end
     end
 
-    local hold = readAutoUnicomHoldState()
-    state.holdInitialized = true
-    state.holdKey = hold.active and (hold.waypoint .. "|" .. hold.path_type) or nil
-    state.holdPayload = hold.active and autoUnicomHoldPayload(hold) or nil
-    state.holdExitSent = hold.active and hold.exit_armed == true or false
-    state.holdEstablishedSent = hold.active and hold.entry_complete == true or false
-    state.holdDescentSent = hold.active and autoUnicomHoldDescending(hold) or false
-    state.holdApproachBlocked = hold.active == true
+    P.baselineAutoUnicomHoldState(P.getHoldRuntimeState())
     if state.holdApproachBlocked then
         state.sent["arrival.approach"] = nil
         state.sent["arrival.on_final"] = nil
@@ -7652,6 +9656,7 @@ end
 function P.updateAutoUnicomGroundEvents()
     local state = P.autoUnicomRuntime
     P.updateAutoUnicomArrivalContext()
+    P.updateAutoUnicomDepartureContext()
     if not state or get(P.airgroundsensor) ~= def.ON then
         if state then
             state.runwayClearSince = nil
@@ -7677,6 +9682,9 @@ function P.updateAutoUnicomGroundEvents()
             state.preflightPlanPending = nil
         end
         state.preflightPlanWasActive = planActive
+        if state.preflightPlanPending and preflightPlan then
+            state.preflightPlanPending = preflightPlan
+        end
 
         if state.preflightPlanPending then
             local beforeTaxi = P.isProcedureActiveOrComplete(def.BEFORETAXIPROCEDURE)
@@ -7701,7 +9709,7 @@ function P.updateAutoUnicomGroundEvents()
         if bpbActive or tireSpeed < -1 then
             autoUnicomEventOnce("departure.start_push", "departure.start_push")
         end
-        if P.isProcedureActiveOrComplete(def.BEFORETAXIPROCEDURE) and tireSpeed > 1 and not bpbActive then
+        if P.isAutoUnicomEventCurrent("departure.taxi_runway", {}) then
             autoUnicomEventOnce("departure.taxi_runway", "departure.taxi_runway")
         end
 
@@ -7733,8 +9741,7 @@ function P.updateAutoUnicomGroundEvents()
                     if now - state.backtrackSince >= 2 then
                         autoUnicomEventOnce(
                             "departure.backtrack",
-                            "departure.backtrack",
-                            { departure_intersection = taxiState.departure_intersection }
+                            "departure.backtrack"
                         )
                     end
                 else
@@ -7768,6 +9775,10 @@ function P.updateAutoUnicomGroundEvents()
         state.arrivalParkingSince = nil
         return
     end
+    if state.arrivalGroundBaselinePending then
+        P.baselineAutoUnicomArrivalGroundState()
+        if state.arrivalGroundBaselinePending then return end
+    end
     local arrivalTaxiState = P.getAutoUnicomArrivalTaxiState()
     if arrivalTaxiState and arrivalTaxiState.valid == true then
         if not state.arrivalTaxiEventsInitialized then
@@ -7798,7 +9809,7 @@ function P.updateAutoUnicomGroundEvents()
     end
 
     P.updateAutoUnicomRunwayCrossing("arrival", P.getAutoUnicomRunwayCrossingState("arrival"))
-    local clear = P.isAircraftOnArrivalRunwaySurface(40) == false
+    local clear = P.isAutoUnicomArrivalRunwayClear() == true
     if not clear then
         state.runwayClearSince = nil
         state.arrivalParkingSince = nil
@@ -7840,66 +9851,158 @@ end
 function P.updateAutoUnicomHoldEvents()
     local state = P.autoUnicomRuntime
     if not state or get(P.airgroundsensor) == def.ON then return end
-    local hold = readAutoUnicomHoldState()
+    if P.isAutoUnicomGoAroundActive() then
+        state.holdInitialized, state.holdApproachBlocked, state.holdExitPending = false, false, nil
+        return
+    end
+    local hold = P.getHoldRuntimeState()
     local key = hold.active and (hold.waypoint .. "|" .. hold.path_type) or nil
     if not state.holdInitialized then
-        state.holdInitialized = true
-        state.holdKey = key
-        state.holdPayload = hold.active and autoUnicomHoldPayload(hold) or nil
-        state.holdExitSent = hold.active and hold.exit_armed == true or false
-        state.holdEstablishedSent = hold.active and hold.entry_complete == true or false
-        state.holdDescentSent = hold.active and autoUnicomHoldDescending(hold) or false
-        state.holdApproachBlocked = hold.active == true
+        P.baselineAutoUnicomHoldState(hold)
         return
     end
 
+    local now = os.time()
     if state.holdKey and state.holdKey ~= key and not state.holdExitSent then
-        if not P.publishRuntimeEvent("enroute.hold_exit", state.holdPayload) then
-            state.holdApproachBlocked = true
-            return
-        end
-        state.holdExitSent = true
+        state.holdPayload.observed_at = now
+        state.holdExitPending = { payload = state.holdPayload, observedAt = now }
     end
-    if key and key ~= state.holdKey then
+    if key ~= state.holdKey then
+        state.holdCycle = (state.holdCycle or 0) + 1
+        P.publishRuntimeEvent("hold.context_changed")
         state.holdKey = key
-        state.holdPayload = autoUnicomHoldPayload(hold)
-        state.holdExitSent = false
-        state.holdEstablishedSent = false
-        state.holdDescentSent = false
-        state.holdApproachBlocked = true
-        state.sent["arrival.approach"] = nil
-        state.sent["arrival.on_final"] = nil
-        state.sent["arrival.short_final"] = nil
-        state.finalSince = nil
-        state.shortFinalSince = nil
-        P.publishRuntimeEvent("enroute.hold_enter", state.holdPayload)
-    elseif not key then
-        state.holdKey = nil
-        state.holdPayload = nil
-        state.holdExitSent = false
-        state.holdEstablishedSent = false
-        state.holdDescentSent = false
+        state.holdPayload = hold.active and autoUnicomHoldPayload(hold) or nil
+        state.holdEntryPending, state.holdEntryObservedAt = key ~= nil, key and now or nil
+        state.holdExitSent, state.holdEstablishedSent, state.holdDescentSent = false, false, false
+        state.holdEstablishedSince, state.holdDescentSince = nil, nil
+        state.holdLevelAltitude, state.holdDescentTargetAltitude = nil, nil
+        state.holdApproachReleasedKey = nil
+        if key then
+            state.sent["arrival.approach"], state.sent["arrival.on_final"], state.sent["arrival.short_final"] = nil, nil, nil
+            state.finalSince, state.shortFinalSince = nil, nil
+        end
+    end
+    state.holdApproachBlocked = key ~= nil
+
+    local pending = state.holdExitPending
+    if pending then
+        local previous = pending.payload
+        local previousKey = tostring(previous.hold_waypoint) .. "|" .. tostring(previous.hold_path_type)
+        if key == previousKey or now - pending.observedAt > autoUnicomCore.EVENT_TTL_SEC["enroute.hold_exit"]
+            or P.publishRuntimeEvent("enroute.hold_exit", previous) then
+            state.holdExitPending = nil
+        end
+    end
+    if not key then return end
+
+    state.holdPayload = autoUnicomHoldPayload(hold)
+
+    if state.holdEntryPending then
+        if hold.entry_complete == true or now - state.holdEntryObservedAt > autoUnicomCore.EVENT_TTL_SEC["enroute.hold_enter"] then
+            state.holdEntryPending = false
+        elseif P.publishRuntimeEvent("enroute.hold_enter", autoUnicomHoldPayload(hold, autoUnicomHoldDescending(hold))) then
+            state.holdEntryPending = false
+            if autoUnicomHoldDescending(hold) then
+                state.holdDescentSent = true
+                state.holdDescentTargetAltitude = hold.target_altitude_ft
+            end
+        end
+    end
+
+    if state.holdApproachReleasedKey == key and state.holdExitSent then
         state.holdApproachBlocked = false
         return
     end
 
+    if P.isArrivalFinalEstablished() then
+        state.holdEstablishedSince = nil
+        if not state.holdExitSent then
+            state.holdExitSent = P.publishRuntimeEvent("enroute.hold_exit", state.holdPayload)
+        end
+        if state.holdApproachReleasedKey ~= key then
+            helpers.logInfoTS("IVAO Auto-Unicom: hold released key=" .. tostring(key)
+                .. " reason=final_established")
+        end
+        state.holdApproachReleasedKey = key
+        state.holdApproachBlocked = false
+        return
+    end
+
+    if state.holdApproachReleasedKey then
+        state.sent["arrival.approach"], state.sent["arrival.on_final"], state.sent["arrival.short_final"] = nil, nil, nil
+        state.finalSince, state.shortFinalSince = nil, nil
+        P.publishRuntimeEvent("hold.approach_blocked")
+    end
+    state.holdApproachReleasedKey = nil
     state.holdApproachBlocked = true
-    state.holdPayload = autoUnicomHoldPayload(hold)
-
-    if not state.holdExitSent and hold.entry_complete and not state.holdEstablishedSent then
-        if P.publishRuntimeEvent("enroute.holding", state.holdPayload) then
-            state.holdEstablishedSent = true
+    -- Exit is planned, but LNAV is still flying the hold until the fix sequences.
+    if hold.exit_armed then
+        state.holdEstablishedSince = nil
+        return
+    end
+    local altitude = tonumber(get(P.altitude_ft)) or tonumber(get(P.altitude))
+    local stable = P.autoUnicomHoldLevelStable(hold)
+    local descending = autoUnicomHoldDescending(hold)
+    local levelChanged = state.holdLevelAltitude and altitude
+        and math.abs(altitude - state.holdLevelAltitude) > 100
+    if stable then
+        state.holdEstablishedSince = state.holdEstablishedSince or now
+        state.holdDescentSince = nil
+        if now - state.holdEstablishedSince >= 3 then
+            if state.holdDescentSent or (state.holdEstablishedSent and levelChanged) then
+                state.holdCycle = (state.holdCycle or 0) + 1
+                P.publishRuntimeEvent("hold.context_changed")
+                state.holdEstablishedSent, state.holdDescentSent = false, false
+                state.holdDescentTargetAltitude = nil
+            end
+            if not state.holdEstablishedSent
+                and P.publishRuntimeEvent("enroute.holding", autoUnicomHoldPayload(hold)) then
+                state.holdEstablishedSent, state.holdLevelAltitude = true, altitude
+            end
+        end
+    else
+        state.holdEstablishedSince = nil
+        if descending and (not state.holdLevelAltitude or (altitude and altitude < state.holdLevelAltitude - 100)) then
+            state.holdDescentSince = state.holdDescentSince or now
+            if now - state.holdDescentSince >= 3 then
+                if state.holdEstablishedSent or (state.holdDescentSent
+                    and state.holdDescentTargetAltitude ~= hold.target_altitude_ft) then
+                    state.holdCycle = (state.holdCycle or 0) + 1
+                    P.publishRuntimeEvent("hold.context_changed")
+                    state.holdEstablishedSent, state.holdDescentSent = false, false
+                end
+                if not state.holdDescentSent
+                    and P.publishRuntimeEvent("enroute.hold_descending", autoUnicomHoldPayload(hold)) then
+                    state.holdDescentSent = true
+                    state.holdDescentTargetAltitude = hold.target_altitude_ft
+                end
+            end
+        else
+            state.holdDescentSince = nil
         end
     end
-    if not state.holdExitSent and autoUnicomHoldDescending(hold) and not state.holdDescentSent then
-        if P.publishRuntimeEvent("enroute.hold_descending", state.holdPayload) then
-            state.holdDescentSent = true
-        end
-    end
+end
 
-    if hold.exit_armed and not state.holdExitSent then
-        if P.publishRuntimeEvent("enroute.hold_exit", state.holdPayload) then
-            state.holdExitSent = true
+function P.onAutoUnicomQueuedEventInvalidated(event)
+    local state = P.autoUnicomRuntime
+    if not state or not event.snapshot then return end
+    if event.id == "departure.taxi_runway" then
+        state.sent[event.id] = nil
+    elseif event.id == "enroute.in_cruise" and event.snapshot.cruise_entry == true then
+        state.cruiseInitialized = false
+        state.cruiseLastReportAt = nil
+    elseif event.id == "arrival.top_of_descent" or event.id == "arrival.on_descent" then
+        state.sent["arrival.descent_entry"] = nil
+    elseif event.id == "arrival.approach" or event.id == "arrival.on_final"
+        or event.id == "arrival.short_final" then
+        state.sent[event.id] = nil
+        if event.id == "arrival.approach" and event.snapshot.progress_boundary_ft == 10000 then
+            state.sent["arrival.descent_level_10000"] = nil
+        end
+    else
+        for _, level in ipairs(AUTO_UNICOM_DESCENT_LEVELS_FT) do
+            local key = "arrival.descent_level_" .. tostring(level)
+            if event.id == key then state.sent[key] = nil; break end
         end
     end
 end
@@ -7907,68 +10010,192 @@ end
 function P.updateAutoUnicomCruiseEvent()
     local state = P.autoUnicomRuntime
     if not state then return end
+    if P.getHoldRuntimeState().active then return end
     local fmsPhase = P.fmsflightphase and tonumber(get(P.fmsflightphase)) or nil
     local cruiseActive = P.flightstate == def.FLIGHTSTATECRUISE
         and fmsPhase == def.FMSFLIGHTPHASE_CRUISE
     if not cruiseActive then
         state.cruiseInitialized = false
         state.cruiseWaypoint = nil
+        state.cruiseVectorActive = false
         state.cruiseLastReportAt = nil
         return
     end
 
-    local waypoint = P.fmsfplnnavid and cleanAutoUnicomWaypoint(get(P.fmsfplnnavid)) or nil
+    local waypoint, vectorActive, vectorHeading = P.getAutoUnicomNavigationTarget()
     if not state.cruiseInitialized then
         state.cruiseWaypoint = waypoint
+        state.cruiseVectorActive = vectorActive
         if P.publishRuntimeEvent("enroute.in_cruise", {
             cruise_entry = true,
-            cruise_next_waypoint = waypoint
+            cruise_next_waypoint = waypoint,
+            navigation_vector_active = vectorActive,
+            navigation_vector_heading_deg = vectorHeading
         }) then
             state.cruiseInitialized = true
             state.cruiseLastReportAt = os.time()
         end
         return
     end
-    if not waypoint then return end
-    if not state.cruiseWaypoint then
-        state.cruiseWaypoint = waypoint
-        return
-    end
-    if waypoint == state.cruiseWaypoint then return end
-
-    local passedWaypoint = state.cruiseWaypoint
-    state.cruiseWaypoint = waypoint
     local now = os.time()
-    local firstReport = state.cruiseLastReportAt == nil
-    if not firstReport and now - state.cruiseLastReportAt < 600 then return end
+    local _, nextWaypointState, nextVectorState = autoUnicomCore.advanceCruiseWaypointState(
+        state.cruiseWaypoint,
+        state.cruiseVectorActive,
+        waypoint,
+        vectorActive
+    )
+    state.cruiseWaypoint = nextWaypointState
+    state.cruiseVectorActive = nextVectorState
+    if not autoUnicomCore.isCruiseReportDue(state.cruiseLastReportAt, now) then return end
 
     local payload = {
-        cruise_waypoint = passedWaypoint,
-        cruise_next_waypoint = waypoint
+        cruise_next_waypoint = waypoint,
+        navigation_vector_active = vectorActive,
+        navigation_vector_heading_deg = vectorHeading
     }
+    -- An active-leg change can be Direct-To/EXEC, not a confirmed physical passage.
+    payload.cruise_periodic = true
     if P.publishRuntimeEvent("enroute.in_cruise", payload) then
         state.cruiseLastReportAt = now
     end
 end
 
+function P.getStableAutoUnicomMcpAltitude()
+    local state = P.autoUnicomRuntime
+    if not state then return nil, true end
+
+    local altitude = P.mcpaltitude and tonumber(get(P.mcpaltitude)) or nil
+    if not altitude or altitude <= 0 or altitude ~= altitude then
+        state.climbMcpCandidate = nil
+        state.climbMcpCandidateSince = nil
+        state.climbMcpStable = nil
+        return nil, true
+    end
+
+    local now = os.time()
+    if state.climbMcpCandidate == nil then
+        state.climbMcpCandidate = altitude
+        state.climbMcpCandidateSince = now
+        state.climbMcpStable = altitude
+        return altitude, true
+    end
+    if state.climbMcpCandidate ~= altitude then
+        state.climbMcpCandidate = altitude
+        state.climbMcpCandidateSince = now
+        return nil, false
+    end
+    if state.climbMcpStable ~= altitude then
+        if now - (state.climbMcpCandidateSince or now) < 1 then return nil, false end
+        state.climbMcpStable = altitude
+    end
+    return state.climbMcpStable, true
+end
+
+function P.updateAutoUnicomClimbResumeEvent(mcpAltitude, mcpStable)
+    local state = P.autoUnicomRuntime
+    local rules = autoUnicomCore.CLIMB_RESUME_RULES
+    if not state then return false end
+    if P.flightstate ~= def.FLIGHTSTATECLIMB or get(P.airgroundsensor) == def.ON then
+        state.climbLevel = nil
+        return false
+    end
+
+    local altitude = tonumber(get(P.altitude_ft or P.altitude))
+    local verticalSpeed = P.verticalspeed and tonumber(get(P.verticalspeed)) or nil
+    if not altitude or altitude <= 0 or altitude ~= altitude or altitude == math.huge
+        or not verticalSpeed or verticalSpeed ~= verticalSpeed or math.abs(verticalSpeed) == math.huge then
+        state.climbLevel = nil
+        return false
+    end
+
+    local now = os.time()
+    local level = state.climbLevel
+    if math.abs(verticalSpeed) <= rules.maxLevelVs then
+        if not level or math.abs(altitude - level.altitude) > rules.levelToleranceFt then
+            level = { altitude = altitude, since = now }
+            state.climbLevel = level
+        end
+        if not level.stable and now - level.since >= rules.levelStableSec then
+            level.stable = true
+            level.altitude = altitude
+            local pressureAltitude = P.pressurealtitudeft and tonumber(get(P.pressurealtitudeft)) or nil
+            if not pressureAltitude or pressureAltitude ~= pressureAltitude
+                or math.abs(pressureAltitude) == math.huge then pressureAltitude = altitude end
+            level.pressureAltitude = pressureAltitude
+        end
+        level.resumeSince = nil
+        return false
+    end
+
+    if not level then return false end
+    if not level.stable or verticalSpeed < -rules.maxLevelVs
+        or altitude < level.altitude - rules.levelToleranceFt then
+        state.climbLevel = nil
+        return false
+    end
+    if verticalSpeed < rules.minClimbVs then
+        level.resumeSince = nil
+        return false
+    end
+    level.resumeSince = level.resumeSince or now
+    if now - level.resumeSince > autoUnicomCore.EVENT_TTL_SEC["departure.climb_resumed"] then
+        state.climbLevel = nil
+        return false
+    end
+    if now - level.resumeSince < rules.climbStableSec
+        or altitude < level.altitude + rules.levelToleranceFt
+        or not mcpStable then return false end
+
+    local cruiseAltitude = P.fmccruisealt and tonumber(get(P.fmccruisealt)) or nil
+    local target = autoUnicomCore.resolveClimbTargetAltitude(altitude, mcpAltitude, cruiseAltitude)
+    if not target or target <= altitude or target == math.huge then return false end
+    local nextWaypoint, vectorActive, vectorHeading = P.getAutoUnicomNavigationTarget()
+    if not P.publishRuntimeEvent("departure.climb_resumed", {
+        climb_from_altitude_ft = level.altitude,
+        climb_from_pressure_altitude_ft = level.pressureAltitude,
+        altitude_ft = altitude,
+        mcp_altitude_ft = mcpAltitude,
+        climb_next_waypoint = nextWaypoint,
+        navigation_vector_active = vectorActive,
+        navigation_vector_heading_deg = vectorHeading
+    }) then return false end
+
+    state.climbLevel = nil
+    state.climbResumeLastAt = now
+    return true
+end
+
 function P.updateAutoUnicomClimbEvents()
     P.updateAutoUnicomAirborneEvent()
-    local nextWaypoint = P.fmsfplnnavid and cleanAutoUnicomWaypoint(get(P.fmsfplnnavid)) or nil
+    local mcpAltitude, mcpStable = P.getStableAutoUnicomMcpAltitude()
+    P.updateAutoUnicomClimbResumeEvent(mcpAltitude, mcpStable)
+    if not mcpStable then return end
+    local nextWaypoint, vectorActive, vectorHeading = P.getAutoUnicomNavigationTarget()
     autoUnicomEventOnce("departure.on_climb", "departure.on_climb", {
-        climb_next_waypoint = nextWaypoint
+        mcp_altitude_ft = mcpAltitude,
+        climb_next_waypoint = nextWaypoint,
+        navigation_vector_active = vectorActive,
+        navigation_vector_heading_deg = vectorHeading
     })
     local altitude = tonumber(get(P.altitude)) or 0
+    local cruiseAltitude = P.fmccruisealt and tonumber(get(P.fmccruisealt)) or nil
+    local state = P.autoUnicomRuntime
     for _, level in ipairs(AUTO_UNICOM_CLIMB_LEVELS_FT) do
         if altitude >= level then
-            autoUnicomEventOnce(
-                "departure.climb_level_" .. tostring(level),
-                "departure.climb_level_" .. tostring(level),
-                {
-                    altitude_ft = level,
-                    pressure_altitude_ft = level,
-                    climb_next_waypoint = nextWaypoint
-                }
-            )
+            local key = "departure.climb_level_" .. tostring(level)
+            if autoUnicomCore.shouldSuppressProgressLevel(level, cruiseAltitude)
+                or (state and state.climbResumeLastAt
+                    and os.time() - state.climbResumeLastAt < autoUnicomCore.CLIMB_RESUME_RULES.progressQuietSec) then
+                if state then state.sent[key] = true end
+            else
+                autoUnicomEventOnce(key, key, {
+                    progress_boundary_ft = level,
+                    mcp_altitude_ft = mcpAltitude,
+                    climb_next_waypoint = nextWaypoint,
+                    navigation_vector_active = vectorActive,
+                    navigation_vector_heading_deg = vectorHeading
+                })
+            end
         end
     end
 end
@@ -7977,41 +10204,68 @@ function P.updateAutoUnicomDescentEvents()
     local state = P.autoUnicomRuntime
     if not state then return end
     local phase = tonumber(get(P.fmsflightphase)) or 0
-    local altitude = tonumber(get(P.altitude)) or 0
-    local approachPhase = phase == def.FMSFLIGHTPHASE_APPROACH
-        or phase == def.FMSFLIGHTPHASE_GO_AROUND_ARMED
+    local altitude = tonumber(get(P.altitude_ft)) or tonumber(get(P.altitude)) or 0
+    local airborne = get(P.airgroundsensor) == def.OFF
+    local goAroundActive = P.isAutoUnicomGoAroundActive()
     local holdBlocksApproach = state.holdApproachBlocked == true
-    if phase == def.FMSFLIGHTPHASE_GO_AROUND and state.lastFmsPhase ~= phase then
-        state.sent["arrival.approach"] = nil
-        state.sent["arrival.on_final"] = nil
-        state.sent["arrival.short_final"] = nil
-        state.finalSince = nil
-        state.shortFinalSince = nil
-        P.publishRuntimeEvent("arrival.go_around")
-    end
+    if airborne and goAroundActive then P.notifyAutoUnicomGoAround() end
+    P.updateAutoUnicomArrivalContext()
     state.lastFmsPhase = phase
+    if state.goAroundNotified and not goAroundActive
+        and (not airborne or (P.flightstate == def.FLIGHTSTATEAPPROACH
+            and phase >= def.FMSFLIGHTPHASE_DESCENT and phase < def.FMSFLIGHTPHASE_GO_AROUND
+            and (tonumber(get(P.verticalspeed)) or 0) <= 150)) then
+        state.goAroundNotified, state.goAroundReportPending = false, false
+        if airborne then
+            state.arrivalEpoch = (state.arrivalEpoch or 0) + 1
+            state.sent["arrival.approach"], state.sent["arrival.on_final"], state.sent["arrival.short_final"] = nil, nil, nil
+            state.finalSince, state.shortFinalSince = nil, nil
+            P.publishRuntimeEvent("arrival.context_changed")
+        end
+    end
+    if state.goAroundReportPending then
+        if not airborne or os.time() - state.goAroundObservedAt > autoUnicomCore.EVENT_TTL_SEC["arrival.go_around"]
+            or P.publishRuntimeEvent("arrival.go_around", state.goAroundPayload) then
+            state.goAroundReportPending = false
+        end
+    end
+    local approachPhase = airborne and P.flightstate == def.FLIGHTSTATEAPPROACH
+        and not goAroundActive and not state.goAroundNotified
+    if not approachPhase then return end
 
     if not state.sent["arrival.descent_entry"] then
-        state.sent["arrival.descent_entry"] = true
-        for _, level in ipairs(AUTO_UNICOM_DESCENT_LEVELS_FT) do
-            if altitude <= level then
-                state.sent["arrival.descent_level_" .. tostring(level)] = true
+        if not state.descentEntryObserved then
+            state.descentEntryObserved = true
+            state.descentFromAltitude = state.descentFromAltitude or altitude
+            state.descentFromPressureAltitude = state.descentFromPressureAltitude
+                or (P.pressurealtitudeft and tonumber(get(P.pressurealtitudeft)))
+            for _, level in ipairs(AUTO_UNICOM_DESCENT_LEVELS_FT) do
+                if altitude <= level or autoUnicomCore.shouldSuppressProgressLevel(level, altitude) then
+                    state.sent["arrival.descent_level_" .. tostring(level)] = true
+                end
             end
         end
         local eventId = P.descentEntryReason == "tod" and "arrival.top_of_descent" or "arrival.on_descent"
-        P.publishRuntimeEvent(eventId)
+        if math.abs(altitude - state.descentFromAltitude) <= 200 then
+            autoUnicomEventOnce("arrival.descent_entry", eventId)
+        else
+            state.sent["arrival.descent_entry"] = true -- expired observation, not a historical catch-up
+        end
     end
 
     for _, level in ipairs(AUTO_UNICOM_DESCENT_LEVELS_FT) do
         local key = "arrival.descent_level_" .. tostring(level)
         if altitude <= level and not state.sent[key] then
-            state.sent[key] = true
             local eventId = key
             if level == 10000 and approachPhase and not holdBlocksApproach then
                 eventId = "arrival.approach"
-                state.sent["arrival.approach"] = true
             end
-            P.publishRuntimeEvent(eventId, { altitude_ft = level, pressure_altitude_ft = level })
+            if altitude < level - 200 then
+                state.sent[key] = true -- no delayed boundary report far below its actual crossing
+            elseif P.publishRuntimeEvent(eventId, { progress_boundary_ft = level }) then
+                state.sent[key] = true
+                if eventId == "arrival.approach" then state.sent["arrival.approach"] = true end
+            end
         end
     end
 
@@ -8065,15 +10319,14 @@ function P.duringclimb()
 end
 
 --------------------------------------------------------------------------------------------------------------
-function P.triggerapproachprep()
+function P.triggerapproachprep(arrivalBelow2500)
     local desIcao = get(P.desicao)
     local desRwy = get(P.desrwy)
     local validDest = helpers.isvalidicao(desIcao) and helpers.isvalidrwy(desRwy)
     local baseKey = validDest and (tostring(desIcao) .. "|" .. tostring(desRwy)) or nil
     local selectedAppId = nil
-    if P.fmsselectedapp and helpers.parseSelectedApproachId then
-        local selectedInfo = helpers.parseSelectedApproachId(get(P.fmsselectedapp), desRwy)
-        selectedAppId = selectedInfo and selectedInfo.id or nil
+    if P.fmsselectedapp and helpers.normalizeRawSelectedApproachId then
+        selectedAppId = helpers.normalizeRawSelectedApproachId(get(P.fmsselectedapp))
     end
 
     local setIlsKey = baseKey
@@ -8093,7 +10346,23 @@ function P.triggerapproachprep()
         P.approachPrepCompletedForKey = nil
         P.approachPrepSequenceActiveKey = nil
     end
-    if not key or P.approachPrepCompletedForKey == key then
+    if not key then
+        return
+    end
+
+    if arrivalBelow2500 == nil then
+        arrivalBelow2500 = P.isArrivalBelow2500Gate()
+    end
+    if arrivalBelow2500 then
+        if P.approachPrepCompletedForKey ~= key then
+            helpers.logInfoTS("ApproachPrepTrigger: superseded at Below 2500 gate for key=" .. tostring(key))
+        end
+        P.approachPrepCompletedForKey = key
+        P.approachPrepSequenceActiveKey = nil
+        return
+    end
+
+    if P.approachPrepCompletedForKey == key then
         return
     end
 
@@ -8253,11 +10522,14 @@ function P.duringdescent()
     if P.pauseTodAutoDisabled then
         if get(P.pausetod) == def.OFF then
             set(P.pausetod, def.ON)
+            helpers.logInfoTS("PauseTODMonitor: restored pause_td after descent start")
         end
-        P.pauseTodAutoDisabled = false
+        P.setPauseTodAutoDisabled(false)
     end
     P.pauseTodMonitorActive = false
     P.pauseTodMcpAltAtPrompt = nil
+    P.clearPauseTodGuardState()
+    P.pauseTodGuardCycleComplete = false
 
     local proc_to_check = def.DURINGDESCENTPROCEDURE
     local targetLoopIndex = P.proceduretable[proc_to_check].loop
@@ -8267,7 +10539,10 @@ function P.duringdescent()
         P.triggerprocedure(proc_to_check)
     end
 
-    P.triggerapproachprep()
+    local altitudeB2500Conditions = P.isArrivalBelow2500Gate()
+    local altitudeB1000Conditions = P.isArrivalBelow1000Gate()
+
+    P.triggerapproachprep(altitudeB2500Conditions)
 
     local lower_airspace_alt = P.configvalues[def.CONFIGLOWEAIRSPACEALT]
     local altitudeB10kConditions = (get(P.altitude) < lower_airspace_alt)
@@ -8279,17 +10554,6 @@ function P.duringdescent()
         P.triggerprocedure(procB10k)
     end
 
-    local destination_altitude = P.getDestinationAirportElevationFt()
-
-    local height_above_field = 99999
-    if destination_altitude and destination_altitude > -1000 then
-        height_above_field = get(P.altitude) - destination_altitude
-    end
-    local radio_alt = get(P.radioaltitude) or 99999
-
-    local radioAltGateB2500 = P.isArrivalRunwayRadioAltGateOpen(8, 60)
-    local radioAltGateB1000 = P.isArrivalRunwayRadioAltGateOpen(4, 40)
-    local altitudeB2500Conditions = (height_above_field < 2500) or ((radio_alt < 2500) and radioAltGateB2500)
     local prevAltitudeB2500Conditions = P.prevAltitudeB2500Conditions == true
     if altitudeB2500Conditions and not prevAltitudeB2500Conditions then
         P.pendingAltitudeB2500Trigger = true
@@ -8307,7 +10571,6 @@ function P.duringdescent()
         end
     end
 
-    local altitudeB1000Conditions = (height_above_field < 1000) or ((radio_alt < 1000) and radioAltGateB1000)
     local prevAltitudeB1000Conditions = P.prevAltitudeB1000Conditions == true
     if altitudeB1000Conditions and not prevAltitudeB1000Conditions then
         P.pendingAltitudeB1000Trigger = true
@@ -8374,40 +10637,60 @@ end
 
 --------------------------------------------------------------------------------------------------------------
 function P.clearStaleDescentRestoreState(restoredFlightState, aircraftIsOnGround)
-    if aircraftIsOnGround or restoredFlightState ~= def.FLIGHTSTATECRUISE then
-        return false
+    local fmsPhase = tonumber(get(P.fmsflightphase)) or 0
+    local recovery = P.descentStateGuard.evaluateRestoreRecovery({
+        aircraft_on_ground = aircraftIsOnGround,
+        restored_flightstate = restoredFlightState,
+        climb_flightstate = def.FLIGHTSTATECLIMB,
+        cruise_flightstate = def.FLIGHTSTATECRUISE,
+        approach_flightstate = def.FLIGHTSTATEAPPROACH,
+        fms_phase = fmsPhase,
+        fms_cruise_phase = def.FMSFLIGHTPHASE_CRUISE,
+        fms_climb_phase = def.FMSFLIGHTPHASE_CLIMB,
+        fms_crz_clb_phase = def.FMSFLIGHTPHASE_CRZ_CLB,
+        go_around_active = P.isAutoUnicomGoAroundActive(),
+        hold_active = P.getHoldRuntimeState().active,
+        vertical_speed_fpm = tonumber(get(P.verticalspeed)) or 0,
+        altitude_ft = tonumber(get(P.altitude)) or 0,
+        cruise_altitude_ft = tonumber(get(P.fmccruisealt)) or 0,
+        strong_descent_fpm = def.DESCENT_TRIGGER_DESCENT_VS_FPM,
+        shallow_descent_fpm = def.DESCENT_TRIGGER_BELOW_CRUISE_VS_FPM,
+        below_cruise_ft = def.DESCENT_TRIGGER_BELOW_CRUISE_FT,
+        climb_recovery_fpm = def.DESCENT_RESTORE_CLIMB_VS_FPM,
+        near_cruise_ft = def.DESCENT_TRIGGER_BELOW_CRUISE_FT,
+        near_level_fpm = def.DESCENT_RESTORE_NEAR_LEVEL_VS_FPM
+    })
+    if not recovery.recover then
+        return false, nil, recovery.pending == true
     end
 
-    local fmsPhase = tonumber(get(P.fmsflightphase)) or 0
-    if fmsPhase ~= def.FMSFLIGHTPHASE_CRUISE then
-        return false
-    end
+    local evidence = recovery.evidence
+    helpers.logInfoTS(string.format(
+        "InflightRestore: stale Descent recovery accepted reason=%s restoredState=%s fmsPhase=%s vs=%d alt=%d fmcCruise=%d",
+        tostring(recovery.reason), tostring(restoredFlightState), tostring(fmsPhase),
+        evidence.vertical_speed_fpm, evidence.altitude_ft, evidence.cruise_altitude_ft))
 
     local procId = def.DURINGDESCENTPROCEDURE
-    local cleared = false
     for idx, loop in ipairs(P.loopStateTables or {}) do
         if loop and loop.lock == procId then
-            helpers.logInfoTS("InflightRestore: clearing stale During Descent loop " .. tostring(idx) .. " at step '" .. tostring(loop.currentStepName) .. "' while restored state and FMS phase are CRUISE")
+            helpers.logInfoTS("InflightRestore: clearing stale During Descent loop " .. tostring(idx) .. " at step '" .. tostring(loop.currentStepName) .. "'")
+            P.clearProcedureQueuedSpeech(loop, "procedure")
             loop.lock = def.NOPROCEDURE
             P.resetLoopState(loop)
             P.saveLoopState(loop, idx)
-            cleared = true
         end
     end
 
     if P.proceduretable[procId] and P.proceduretable[procId].set then
-        helpers.logInfoTS("InflightRestore: clearing stale During Descent set flag while restored state and FMS phase are CRUISE")
+        helpers.logInfoTS("InflightRestore: clearing stale During Descent set flag")
         P.proceduretable[procId].set = false
         if P.ProcSetStatusarraydr then
             set(P.ProcSetStatusarraydr, 0, procId)
         end
-        cleared = true
     end
 
-    if cleared then
-        P.armDescentTriggerRestoreHold("stale descent restore state cleared")
-    end
-    return cleared
+    P.armDescentTriggerRestoreHold("stale descent restore state recovered")
+    return true, recovery.flightstate or def.FLIGHTSTATECRUISE
 end
 
 --------------------------------------------------------------------------------------------------------------
@@ -8428,8 +10711,15 @@ function P.hasActualDescentEvidence()
     local vs = tonumber(get(P.verticalspeed)) or 0
     local altitude = tonumber(get(P.altitude)) or 0
     local fmcCruiseAlt = tonumber(get(P.fmccruisealt)) or 0
-    local belowCruise = (fmcCruiseAlt > 0) and (altitude < (fmcCruiseAlt - def.DESCENT_TRIGGER_BELOW_CRUISE_FT))
-    return (vs <= def.DESCENT_TRIGGER_DESCENT_VS_FPM) or belowCruise, vs, altitude, fmcCruiseAlt
+    local evidence = P.descentStateGuard.evaluateDescentEvidence({
+        vertical_speed_fpm = vs,
+        altitude_ft = altitude,
+        cruise_altitude_ft = fmcCruiseAlt,
+        strong_descent_fpm = def.DESCENT_TRIGGER_DESCENT_VS_FPM,
+        shallow_descent_fpm = def.DESCENT_TRIGGER_BELOW_CRUISE_VS_FPM,
+        below_cruise_ft = def.DESCENT_TRIGGER_BELOW_CRUISE_FT
+    })
+    return evidence.active, vs, altitude, fmcCruiseAlt
 end
 
 --------------------------------------------------------------------------------------------------------------
@@ -8608,7 +10898,7 @@ function P.determineFlightStateFromProcedures()
     -- 2. Find the first procedure that is NOT set
     for _, procInfo in ipairs(orderedProcs) do
         -- Skip procedures without a defined .set flag if any exist
-        if procInfo.data and procInfo.data.set ~= nil then 
+        if procInfo.data and not procInfo.data.stateNeutral and procInfo.data.set ~= nil then
             if not procInfo.data.set then
                 firstUnsetProcKey = procInfo.key
                 firstUnsetProcName = procInfo.data.name or ("ID:"..firstUnsetProcKey)
@@ -8680,29 +10970,44 @@ function P.autofunctions()
     local currentFlightState = P.flightstate
 
     if P.isReloadWithinSession then
-        if not aircraftIsOnGround and currentFlightState == def.FLIGHTSTATECRUISE then
-            local staleDescentCleared = P.clearStaleDescentRestoreState(currentFlightState, aircraftIsOnGround)
-            if not staleDescentCleared then
+        local staleDescentRecovered = false
+        local recoveredFlightState
+        P.staleDescentRestorePending = false
+        if not aircraftIsOnGround and
+            (currentFlightState == def.FLIGHTSTATECRUISE or currentFlightState == def.FLIGHTSTATEAPPROACH) then
+            staleDescentRecovered, recoveredFlightState, P.staleDescentRestorePending =
+                P.clearStaleDescentRestoreState(currentFlightState, aircraftIsOnGround)
+            if currentFlightState == def.FLIGHTSTATECRUISE and not staleDescentRecovered then
                 P.armDescentTriggerRestoreHold("inflight restore while CRUISE")
             end
         end
 
         local stateFromProcs = P.determineFlightStateFromProcedures()
         local stateIsPlausible = false
-        local finalState = stateFromProcs
+        local finalState = staleDescentRecovered and recoveredFlightState or stateFromProcs
+        -- An unset procedure's minimum allowed state cannot undo an established descent.
+        -- Only the existing stale-descent recovery may release the restored APPROACH state.
+        if not aircraftIsOnGround and currentFlightState == def.FLIGHTSTATEAPPROACH
+            and not staleDescentRecovered then
+            finalState = currentFlightState
+        elseif not aircraftIsOnGround and currentFlightState == def.FLIGHTSTATECLIMB
+            and finalState == def.FLIGHTSTATECRUISE and get(P.fmsflightphase) == def.FMSFLIGHTPHASE_CLIMB then
+            -- A procedure's minimum state is not a cruise transition, even during a level-off.
+            finalState = currentFlightState
+        end
 
         sasl.logDebug("State from Procs = " .. stateFromProcs .. ", On Ground = " .. tostring(aircraftIsOnGround))
         if aircraftIsOnGround then
-            if stateFromProcs == def.FLIGHTSTATEPREFLIGHT or
-               stateFromProcs == def.FLIGHTSTATETAXITOGATE or
-               stateFromProcs == def.FLIGHTSTATESHUTDOWN then
+            if finalState == def.FLIGHTSTATEPREFLIGHT or
+               finalState == def.FLIGHTSTATETAXITOGATE or
+               finalState == def.FLIGHTSTATESHUTDOWN then
                 stateIsPlausible = true
             end
         else
-            if stateFromProcs == def.FLIGHTSTATEINITIALCLIMB or
-               stateFromProcs == def.FLIGHTSTATECLIMB or
-               stateFromProcs == def.FLIGHTSTATECRUISE or
-               stateFromProcs == def.FLIGHTSTATEAPPROACH then
+            if finalState == def.FLIGHTSTATEINITIALCLIMB or
+               finalState == def.FLIGHTSTATECLIMB or
+               finalState == def.FLIGHTSTATECRUISE or
+               finalState == def.FLIGHTSTATEAPPROACH then
                 stateIsPlausible = true
             end
         end
@@ -8725,7 +11030,7 @@ function P.autofunctions()
             end
             helpers.logInfoTS("State after fallback: " .. finalState)
         else
-            sasl.logDebug("State from procedures ("..finalState..") is plausible.")
+            sasl.logDebug("Resolved restore state ("..finalState..") is plausible.")
         end
 
         if finalState ~= currentFlightState then
@@ -8741,6 +11046,15 @@ function P.autofunctions()
 
         P.baselineAutoUnicomRuntimeEvents()
         P.isReloadWithinSession = false
+    elseif P.staleDescentRestorePending then
+        local recovered, recoveredState, pending = P.clearStaleDescentRestoreState(
+            currentFlightState, aircraftIsOnGround)
+        P.staleDescentRestorePending = pending == true
+        if recovered then
+            P.flightstate = recoveredState
+            flightStateChanged = true
+            P.baselineAutoUnicomRuntimeEvents()
+        end
     end
 
     currentFlightState = P.flightstate
@@ -8758,7 +11072,10 @@ function P.autofunctions()
             P.triggerprocedure(def.BEFORETAKEOFFPROCEDURE)
         end
     
-        local triggerConditionsMet_AL = (((get(P.groundspeed) < 45) and (P.aircraftonrwy(def.ARRIVAL, 40, 20) or (helpers.roundnumber(get(P.groundspeed)) == 0))) or (get(P.positionlights) == def.POSLIGHTSSTEADY))
+        local triggerConditionsMet_AL = (get(P.groundspeed) < 45)
+            and (P.aircraftonrwy(def.ARRIVAL, 40, 20)
+                or helpers.roundnumber(get(P.groundspeed)) == 0
+                or get(P.positionlights) == def.POSLIGHTSSTEADY)
         if triggerConditionsMet_AL and currentFlightState >= def.FLIGHTSTATEAPPROACH then
             P.triggerprocedure(def.AFTERLANDINGPROCEDURE)
         end
@@ -8876,11 +11193,11 @@ function P.runOnePreOngoingTask()
             elseif (P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON) then
                 if ((get(P.centertanklbs) > 1000) and (get(P.centertanklpress) > 0) and (get(P.centertankrpress) > 0) and (get(P.centertankstat) > 0)) then
                     if ((get(P.centertanklswitch) == def.OFF) or (get(P.centertankrswitch) == def.OFF)) then
-                        P.commandtableentry(def.TEXT, "Set Center Tank Fuel Pumps On")
+                        P.queueOngoingAdvice("center_tank", "Set Center Tank Fuel Pumps On", { target = def.ON }, nil, "advice")
                     end
                 elseif ((get(P.centertanklbs) <= 1000)) or ((get(P.centertanklpress) == 0) and (get(P.centertankrpress) == 0)) then
                     if ((get(P.centertanklswitch) == def.ON) or (get(P.centertankrswitch) == def.ON)) then
-                        P.commandtableentry(def.TEXT, "Set Center Tank Fuel Pumps Off")
+                        P.queueOngoingAdvice("center_tank", "Set Center Tank Fuel Pumps Off", { target = def.OFF }, nil, "advice")
                     end
                 end
             end
@@ -8892,34 +11209,21 @@ function P.runOnePreOngoingTask()
                 if (P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON) and (P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON) then
                     set(P.cabincruisealt, fmccruisealttmp)
                 elseif (P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON) then
-                    P.commandtableentry(def.TEXT, "Set Cabin Cruise Alitude " .. helpers.addspaces(fmccruisealttmp))
+                    P.queueOngoingAdvice("cabin_cruise_altitude", "Set Cabin Cruise Alitude " .. helpers.addspaces(fmccruisealttmp), { target = fmccruisealttmp }, nil, "advice")
                 end
             end
         end
     elseif idx == 3 then
         local destination_icao = string.upper(helpers.cleanstring(get(P.desicao) or ""))
         if (P.flightstate < def.FLIGHTSTATEAPPROACH) and helpers.isvalidicao(destination_icao) then
-            local deslandingalttmp = 0
-            local haslandingalt = false
-
             local airportElevationFt = P.getDestinationAirportElevationFt()
-            if airportElevationFt then
-                deslandingalttmp = helpers.roundnumber(airportElevationFt / 50) * 50
-                haslandingalt = true
-            elseif get(P.desrwyalt) > -1000 then
-                deslandingalttmp = helpers.roundnumber(get(P.desrwyalt) / 50) * 50
-                haslandingalt = true
-            end
-
-            if haslandingalt then
-                if deslandingalttmp < 0 then
-                    deslandingalttmp = 0
-                end
+            if airportElevationFt ~= nil then
+                local deslandingalttmp = math.max(0, helpers.roundnumber(airportElevationFt / 50) * 50)
                 if get(P.cabinlandingalt) ~= deslandingalttmp then
                     if (P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON) and (P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON) then
                         set(P.cabinlandingalt, deslandingalttmp)
                     elseif (P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON) then
-                        P.commandtableentry(def.TEXT, "Set Cabin Landing Altitude " .. helpers.addspaces(deslandingalttmp))
+                        P.queueOngoingAdvice("cabin_landing_altitude", "Set Cabin Landing Altitude " .. helpers.addspaces(deslandingalttmp), { target = deslandingalttmp }, nil, "advice")
                     end
                 end
             end
@@ -8939,117 +11243,8 @@ function P.runOneCoreOngoingTask()
         idx = 4
     end
 
-    if idx == 4 then
-        if (P.configvalues[def.CONFIGAUTOANTIICE] == def.ON) then
-            if (get(P.airgroundsensor) == def.ON) then
-                local apu_bleed_ok = P.apurunning() and (get(P.apubleedpos) == def.ON)
-                local eng_bleed_ok = P.enginesrunning() and ((get(P.eng1bleedpos) == def.ON) or (get(P.eng2bleedpos) == def.ON))
-                local bleed_ok = apu_bleed_ok or eng_bleed_ok
-
-                local dep_phase = (P.flightstate == def.FLIGHTSTATEPREFLIGHT)
-                local arr_afterlanding = (P.flightstate == def.FLIGHTSTATEAFTERLANDING)
-                local arr_taxi_to_gate = (P.flightstate == def.FLIGHTSTATETAXITOGATE)
-
-                local wx
-                if dep_phase then
-                    wx = P.depmetar.decodedmetar
-                else
-                    wx = P.desmetar.decodedmetar
-                end
-
-                local tat_c = get(P.tatdegc)
-                local ground_icing = helpers.isGroundIcingCondition(wx, tat_c)
-                ground_icing = not not ground_icing
-
-                local function anyAntiIceOn()
-                    return (get(P.eng1heatpos) == def.ON) or (get(P.eng2heatpos) == def.ON) or (get(P.wingheatpos) == def.ON)
-                end
-
-                local function anyAntiIceOff()
-                    return (get(P.eng1heatpos) == def.OFF) or (get(P.eng2heatpos) == def.OFF) or (get(P.wingheatpos) == def.OFF)
-                end
-
-                if dep_phase then
-                    if (P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON) and (P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON) then
-                        if ground_icing and bleed_ok then
-                            P.iceprotection(def.ON)
-                        else
-                            P.iceprotection(def.OFF)
-                        end
-                    else
-                        if ground_icing and bleed_ok then
-                            if anyAntiIceOff() then
-                                P.commandtableentry(def.TEXT, "Ground Icing Conditions, Switch Anti Icing On")
-                            end
-                        else
-                            if anyAntiIceOn() then
-                                P.commandtableentry(def.TEXT, "No Ground Icing Conditions, Switch Anti Icing Off")
-                            end
-                        end
-                    end
-
-                elseif arr_afterlanding then
-                    if (P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON) and (P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON) then
-                        if ground_icing and bleed_ok then
-                            P.iceprotection(def.ON)
-                        end
-                    else
-                        if ground_icing and bleed_ok then
-                            if anyAntiIceOff() then
-                                P.commandtableentry(def.TEXT, "Icing Conditions After Landing, Switch Anti Icing On")
-                            end
-                        end
-                    end
-
-                elseif arr_taxi_to_gate then
-                    if (P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON) and (P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON) then
-                        if ground_icing and bleed_ok then
-                            P.iceprotection(def.ON)
-                        else
-                            P.iceprotection(def.OFF)
-                        end
-                    else
-                        if ground_icing and bleed_ok then
-                            if anyAntiIceOff() then
-                                P.commandtableentry(def.TEXT, "Icing Conditions Taxi In, Switch Anti Icing On")
-                            end
-                        else
-                            if anyAntiIceOn() then
-                                P.commandtableentry(def.TEXT, "No Icing Conditions Taxi In, Switch Anti Icing Off")
-                            end
-                        end
-                    end
-                end
-
-            else
-                if (P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON)
-                and (P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON) then
-
-                    if ((get(P.frameice) > 0.01) and (get(P.altitude) < 30000)) then
-                        P.iceprotection(def.ON)
-                    elseif ((get(P.altitude) > 30000) or (get(P.tatdegc) > 10)) then
-                        P.iceprotection(def.OFF)
-                    end
-
-                elseif (P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON) then
-
-                    if ((get(P.frameice) > 0.01) and (get(P.altitude) < 30000)) then
-                        if ((get(P.eng1heatpos) == def.OFF) or (get(P.eng2heatpos) == def.OFF) or (get(P.wingheatpos) == def.OFF)) then
-                            P.commandtableentry(def.TEXT, "Caution Icing Detected, Switch Anti Icing On")
-                        end
-                    elseif (get(P.altitude) > 30000) then
-                        if ((get(P.eng1heatpos) == def.ON) or (get(P.eng2heatpos) == def.ON) or (get(P.wingheatpos) == def.ON)) then
-                            P.commandtableentry(def.TEXT, "Above 30000 Feet, Switch Anti Icing Off")
-                        end
-                    elseif (get(P.tatdegc) > 10) then
-                        if ((get(P.eng1heatpos) == def.ON) or (get(P.eng2heatpos) == def.ON) or (get(P.wingheatpos) == def.ON)) then
-                            P.commandtableentry(def.TEXT, "T A T above 10 degrees, Switch Anti Icing Off")
-                        end
-                    end
-                end
-            end
-        end
-    elseif idx == 5 then
+    -- Slot 4 is reserved; updateAntiIce owns ground and airborne protection.
+    if idx == 5 then
         if (P.configvalues[def.CONFIGAUTOWIPER] == def.ON) then
             local groundspeed = get(P.groundspeed)
             local wipersOn = (get(P.lwiperpos) ~= def.WIPEROFF) or (get(P.rwiperpos) ~= def.WIPEROFF)
@@ -9064,7 +11259,7 @@ function P.runOneCoreOngoingTask()
                 end
             elseif (P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON) then
                 if (groundspeed > 250) and wipersOn then
-                    P.commandtableentry(def.TEXT, "Wipers On above 250 knots - set Off")
+                    P.queueOngoingAdvice("wipers", "Wipers On above 250 knots - set Off", nil, nil, "advice")
                 end
             end
         end
@@ -9112,7 +11307,7 @@ function P.runOneCoreOngoingTask()
                             qnhText = helpers.formatQnhValue(baroinchtmp, false)
                         end
                         if qnhText then
-                            P.commandtableentry(def.TEXT, "Set Q N H " .. helpers.addspaces(qnhText))
+                            P.queueOngoingAdvice("ground_qnh", "Set Q N H " .. helpers.addspaces(qnhText), { target = baropastmp, units = get(P.baroinhpa) }, nil, "advice")
                         end
                     end
                 end
@@ -9124,6 +11319,113 @@ function P.runOneCoreOngoingTask()
     if P.ongoingcoretaskindex > 6 then
         P.ongoingcoretaskindex = 4
     end
+end
+
+--------------------------------------------------------------------------------------------------------------
+
+function P.resetArrivalSetupMonitor(contextKey, clearSpeech)
+    local hadWarning = P.arrivalSetupWarningActive == true
+    P.arrivalSetupWarningKey = contextKey
+    P.arrivalSetupMissingSince = nil
+    P.arrivalSetupEarlyWarned = false
+    P.arrivalSetupFinalWarned = false
+    P.arrivalSetupFallbackWarned = false
+    P.arrivalSetupWarningActive = false
+    if clearSpeech and hadWarning and P.clearYalQueuedSpeech then
+        P.clearYalQueuedSpeech(def.ARRIVAL_SETUP_WARNING_KEY)
+    end
+end
+
+function P.arrivalSetupWarningText(missingKind, stage)
+    local suffix = stage == "fallback" and "" or " before Top of Descent"
+    if missingKind == "destination" then
+        return "Set Destination Airport, Runway and Approach in F M C" .. suffix
+    elseif missingKind == "runway" then
+        return "Set Destination Runway and Approach in F M C" .. suffix
+    end
+    return "Select Approach in F M C" .. suffix
+end
+
+function P.updateArrivalSetupMonitor(context)
+    context = context or {}
+    if context.aircraft_in_air ~= true then
+        if P.arrivalSetupWarningKey ~= nil or P.arrivalSetupMissingSince ~= nil then
+            P.resetArrivalSetupMonitor(nil, true)
+        end
+        return false
+    end
+
+    local approachSourceAvailable = P.fmsselectedapp and isProperty(P.fmsselectedapp)
+    if not approachSourceAvailable then
+        if P.arrivalSetupWarningKey ~= nil or P.arrivalSetupMissingSince ~= nil then
+            P.resetArrivalSetupMonitor(nil, true)
+        end
+        return false
+    end
+
+    local destination = tostring(get(P.desicao) or ""):upper()
+    local runway = tostring(get(P.desrwy) or ""):upper()
+    local contextKey = destination .. "|" .. runway
+    if P.arrivalSetupWarningKey ~= contextKey then
+        P.resetArrivalSetupMonitor(contextKey, true)
+    end
+
+    local selectedApproach = helpers.normalizeRawSelectedApproachId(get(P.fmsselectedapp))
+    local destinationValid = helpers.isvalidicao(destination)
+    local runwayValid = helpers.isvalidrwy(runway)
+    local setupComplete = destinationValid and runwayValid and selectedApproach ~= nil
+    if setupComplete then
+        if P.arrivalSetupMissingSince ~= nil or P.arrivalSetupWarningActive then
+            P.resetArrivalSetupMonitor(contextKey, true)
+        end
+        return false
+    end
+
+    local now = os.time()
+    if P.arrivalSetupMissingSince == nil or now < P.arrivalSetupMissingSince then
+        P.arrivalSetupMissingSince = now
+    end
+    local result = P.routeWarningGuard.evaluateArrivalSetup({
+        approach_source_available = true,
+        destination_valid = destinationValid,
+        runway_valid = runwayValid,
+        approach_selected = selectedApproach ~= nil,
+        missing_for_sec = now - P.arrivalSetupMissingSince,
+        stable_sec = def.ARRIVAL_SETUP_MISSING_STABLE_SEC,
+        pre_tod_eligible = context.pre_tod_eligible == true,
+        post_tod_eligible = context.post_tod_eligible == true,
+        tod_distance_nm = context.tod_distance_nm,
+        ground_speed_kt = context.ground_speed_kt,
+        early_tod_min = def.ARRIVAL_SETUP_EARLY_TOD_MIN,
+        early_tod_fallback_nm = def.ARRIVAL_SETUP_EARLY_TOD_FALLBACK_NM,
+        final_tod_nm = def.ARRIVAL_SETUP_FINAL_TOD_NM,
+        early_warned = P.arrivalSetupEarlyWarned,
+        final_warned = P.arrivalSetupFinalWarned,
+        fallback_warned = P.arrivalSetupFallbackWarned
+    })
+
+    if result.status == "warning" then
+        local text = P.arrivalSetupWarningText(result.missing_kind, result.stage)
+        P.arrivalSetupWarningActive = true
+        P.queueOngoingAdvice("arrival_setup", text, nil, def.ARRIVAL_SETUP_WARNING_KEY)
+        if result.stage == "early" then
+            P.arrivalSetupEarlyWarned = true
+        elseif result.stage == "final" then
+            P.arrivalSetupEarlyWarned = true
+            P.arrivalSetupFinalWarned = true
+        elseif result.stage == "fallback" then
+            P.arrivalSetupEarlyWarned = true
+            P.arrivalSetupFinalWarned = true
+            P.arrivalSetupFallbackWarned = true
+        end
+        helpers.logInfoTS(string.format(
+            "ArrivalSetup warning stage=%s missing=%s dest=%s runway=%s app=%s tod=%.1f timeToTod=%s",
+            tostring(result.stage), tostring(result.missing_kind), destination, runway,
+            tostring(selectedApproach or "------"), tonumber(context.tod_distance_nm) or -1,
+            result.time_to_tod_min and tostring(helpers.roundnumber(result.time_to_tod_min, 1)) or "n/a"
+        ))
+    end
+    return result.incomplete == true
 end
 
 --------------------------------------------------------------------------------------------------------------
@@ -9154,7 +11456,8 @@ local function updateRouteMayEndEarlyCandidate(diff, distDest, remainingDistance
     if not P.routeMayEndEarlyWarned
         and elapsed >= def.ROUTE_ENDS_EARLY_STABLE_SEC
         and P.routeMayEndEarlyBadCount >= def.ROUTE_ENDS_EARLY_MIN_BAD_SAMPLES then
-        P.commandtableentry(def.TEXT, "Warning: Route may end too early. Check Arrival / Approach setup.")
+        P.queueOngoingAdvice("route", "Warning: Route may end too early. Check Arrival / Approach setup.",
+            { kind = "early", route = P.conditionalRouteContext() }, "warning:route_ends_early")
         P.routeMayEndEarlyWarned = true
         helpers.logDebugTS(
             "RouteEndsEarly warning: diff=" .. tostring(diff) ..
@@ -9163,6 +11466,49 @@ local function updateRouteMayEndEarlyCandidate(diff, distDest, remainingDistance
             " tod=" .. tostring(todDistance) ..
             " fmsPhase=" .. tostring(fmsPhase) ..
             " samples=" .. tostring(P.routeMayEndEarlyBadCount) ..
+            " elapsed=" .. tostring(helpers.roundnumber(elapsed, 1))
+        )
+    end
+end
+
+function P.resetRouteEndsBeforeTodCandidate(clearWarning, clearHistory)
+    if P.routeEndsBeforeTodTimer then
+        sasl.stopTimer(P.routeEndsBeforeTodTimer)
+    end
+    P.routeEndsBeforeTodTimer = nil
+    P.routeEndsBeforeTodBadCount = 0
+    if clearWarning then
+        P.routeEndsBeforeTodWarned = false
+    end
+    if clearHistory then
+        P.routeEndsBeforeTodLastTod = nil
+        P.routeEndsBeforeTodLastDistDest = nil
+        P.routeEndsBeforeTodLastReference = nil
+    end
+end
+
+function P.updateRouteEndsBeforeTodCandidate(result, fmsPhase)
+    if not P.routeEndsBeforeTodTimer then
+        P.routeEndsBeforeTodTimer = sasl.createTimer()
+        sasl.startTimer(P.routeEndsBeforeTodTimer)
+        P.routeEndsBeforeTodBadCount = 0
+    end
+
+    P.routeEndsBeforeTodBadCount = (P.routeEndsBeforeTodBadCount or 0) + 1
+    local elapsed = sasl.getElapsedSeconds(P.routeEndsBeforeTodTimer) or 0
+    if not P.routeEndsBeforeTodWarned
+        and elapsed >= def.ROUTE_ENDS_BEFORE_TOD_STABLE_SEC
+        and P.routeEndsBeforeTodBadCount >= def.ROUTE_ENDS_BEFORE_TOD_MIN_BAD_SAMPLES then
+        P.queueOngoingAdvice("route", "Warning: Route may end before Top of Descent, check Arrival setup",
+            { kind = "before_tod", route = P.conditionalRouteContext() }, "warning:route_before_tod")
+        P.routeEndsBeforeTodWarned = true
+        helpers.logDebugTS(
+            "RouteEndsBeforeTod warning: diff=" .. tostring(result.diff_nm) ..
+            " distDest=" .. tostring(result.destination_distance_nm) ..
+            " remaining=" .. tostring(result.reference_distance_nm) ..
+            " tod=" .. tostring(result.tod_distance_nm) ..
+            " fmsPhase=" .. tostring(fmsPhase) ..
+            " samples=" .. tostring(P.routeEndsBeforeTodBadCount) ..
             " elapsed=" .. tostring(helpers.roundnumber(elapsed, 1))
         )
     end
@@ -9238,6 +11584,12 @@ local function speedbrakeForgottenMonitorEligible(flightState, fmsPhase)
         or (fmsPhase == def.FMSFLIGHTPHASE_APPROACH)
 end
 
+function P.isZiboSpeedbrakeAssistEnabled()
+    local assistRef = P.ziboDragRequiredAssist
+    return assistRef and isProperty(assistRef)
+        and ((read_optional_number_dataref(assistRef) or 0) == 1)
+end
+
 local function clearQueuedDragRequiredAdvice()
     if P.clearYalQueuedSpeech then
         P.clearYalQueuedSpeech(DRAG_REQUIRED_KEY)
@@ -9286,11 +11638,9 @@ end
 function P.checkDragRequiredAdvice()
     local rawRef = P.ziboDragRequired
     local unhandledRef = P.ziboDragRequiredUnhandled
-    local assistRef = P.ziboDragRequiredAssist
     local hasRawRef = rawRef and isProperty(rawRef)
     local hasUnhandledRef = unhandledRef and isProperty(unhandledRef)
-    local assistEnabled = assistRef and isProperty(assistRef)
-        and ((read_optional_number_dataref(assistRef) or 0) == 1)
+    local assistEnabled = P.isZiboSpeedbrakeAssistEnabled()
 
     if assistEnabled then
         if not P.dragRequiredAssistSuppressed
@@ -9337,7 +11687,7 @@ function P.checkDragRequiredAdvice()
         if wasActive and speedbrakesExtended then
             removeQueuedSpeedbrakeForgottenWarnings()
             P.speedbrakeForgottenLastWarnAt = now
-            P.commandtableentry(def.TEXT, DRAG_NO_LONGER_REQUIRED_TEXT, DRAG_NO_LONGER_REQUIRED_KEY)
+            P.queueOngoingAdvice("drag_no_longer_required", DRAG_NO_LONGER_REQUIRED_TEXT, nil, DRAG_NO_LONGER_REQUIRED_KEY)
             helpers.logDebugTS("DragRequiredAdvice: no longer required warning queued")
         end
         return
@@ -9362,13 +11712,23 @@ function P.checkDragRequiredAdvice()
 
     if (P.dragRequiredAdviceLastWarnAt == nil)
         or ((now - P.dragRequiredAdviceLastWarnAt) >= def.DRAG_REQUIRED_REPEAT_SEC) then
-        P.commandtableentry(def.TEXT, DRAG_REQUIRED_TEXT, DRAG_REQUIRED_KEY)
+        P.queueOngoingAdvice("drag_required", DRAG_REQUIRED_TEXT, nil, DRAG_REQUIRED_KEY)
         P.dragRequiredAdviceLastWarnAt = now
         helpers.logDebugTS("DragRequiredAdvice: warning queued")
     end
 end
 
 function P.checkSpeedbrakeForgotten()
+    if P.isZiboSpeedbrakeAssistEnabled() then
+        if not P.speedbrakeForgottenAssistSuppressed then
+            resetSpeedbrakeForgottenMonitor()
+            P.speedbrakeForgottenAssistSuppressed = true
+            helpers.logDebugTS("SpeedbrakeForgotten: suppressed by Zibo speedbrake assist")
+        end
+        return
+    end
+    P.speedbrakeForgottenAssistSuppressed = false
+
     local now = os.time() or 0
     local inAir = (get(P.airgroundsensor) == def.OFF)
     local extended, lever, ratio, anim = getSpeedbrakeForgottenExtendedState()
@@ -9471,7 +11831,7 @@ function P.checkSpeedbrakeForgotten()
 
     if (P.speedbrakeForgottenLastWarnAt == nil)
         or ((now - P.speedbrakeForgottenLastWarnAt) >= def.SPEEDBRAKE_FORGOTTEN_REPEAT_SEC) then
-        P.commandtableentry(def.TEXT, SPEEDBRAKE_FORGOTTEN_TEXT)
+        P.queueOngoingAdvice("speedbrake_forgotten", SPEEDBRAKE_FORGOTTEN_TEXT, nil, SPEEDBRAKE_FORGOTTEN_KEY)
         P.speedbrakeForgottenLastWarnAt = now
         helpers.logInfoTS(
             "SpeedbrakeForgotten: warning reason=" .. tostring(reason) ..
@@ -9487,6 +11847,166 @@ function P.checkSpeedbrakeForgotten()
 end
 
 --------------------------------------------------------------------------------------------------------------
+function P.getDepartureMcpSpeedContextKey()
+    local icao = P.depicao and helpers.cleanstring(tostring(get(P.depicao) or "")) or ""
+    local runway = P.deprwy and helpers.cleanstring(tostring(get(P.deprwy) or "")) or ""
+    local sid = ""
+    if P.fmsselectedsid and isProperty(P.fmsselectedsid) then
+        sid = helpers.cleanstring(tostring(get(P.fmsselectedsid) or ""))
+    end
+    return string.upper(icao .. "|" .. runway .. "|" .. sid)
+end
+
+function P.clearDepartureMcpSpeedAdvice()
+    if not P.clearYalQueuedSpeech then
+        return
+    end
+    P.clearYalQueuedSpeech("advice:mcp_speed")
+    if P.takeoffReadinessGuard and P.takeoffReadinessGuard.SPEECH_KEYS then
+        P.clearYalQueuedSpeech(P.takeoffReadinessGuard.SPEECH_KEYS.mcp_speed)
+    end
+    if P.procedureSpeechKey then
+        P.clearYalQueuedSpeech(P.procedureSpeechKey(def.BEFORETAKEOFFPROCEDURE, "check_mcp_speed", "step"))
+    end
+end
+
+function P.getDepartureMcpSpeedTarget()
+    local v2 = helpers.roundnumber(tonumber(get(P.v2speed)) or 0, 0)
+    local override = tonumber(P.departureMcpSpeedPilotOverride)
+    if v2 > 0 and override and override >= v2 then
+        return helpers.roundnumber(override, 0), true
+    end
+    return v2, false
+end
+
+function P.isDepartureMcpSpeedSelectionPending()
+    local candidate = tonumber(P.departureMcpSpeedCandidate)
+    local v2 = helpers.roundnumber(tonumber(get(P.v2speed)) or 0, 0)
+    local current = helpers.roundnumber(tonumber(get(P.mcpspeed)) or 0, 0)
+    return candidate ~= nil and v2 > 0 and candidate >= v2 and current == candidate
+end
+
+function P.setDepartureMcpSpeed(target)
+    target = helpers.roundnumber(tonumber(target) or 0, 0)
+    if target <= 0 then
+        return false
+    end
+    P.departureMcpSpeedOwnWriteTarget = target
+    P.departureMcpSpeedOwnWriteUntil = os.time() + 2
+    P.departureMcpSpeedCandidate = nil
+    P.departureMcpSpeedCandidateSince = nil
+    set(P.mcpspeed, target)
+    return true
+end
+
+function P.updateDepartureMcpSpeedOwnership()
+    if not (P.mcpspeed and P.v2speed and P.airgroundsensor) then
+        return
+    end
+
+    local current = helpers.roundnumber(tonumber(get(P.mcpspeed)) or 0, 0)
+    local v2 = helpers.roundnumber(tonumber(get(P.v2speed)) or 0, 0)
+    local contextKey = P.getDepartureMcpSpeedContextKey()
+    local now = os.time()
+
+    if P.departureMcpSpeedContextKey ~= contextKey then
+        if P.departureMcpSpeedPilotOverride ~= nil then
+            helpers.logInfoTS("DepartureMCPSpeed: pilot override cleared after departure context change")
+        end
+        P.departureMcpSpeedContextKey = contextKey
+        P.departureMcpSpeedLastObserved = current
+        P.departureMcpSpeedCandidate = nil
+        P.departureMcpSpeedCandidateSince = nil
+        P.departureMcpSpeedPilotOverride = nil
+        P.departureMcpSpeedOwnWriteTarget = nil
+        P.departureMcpSpeedOwnWriteUntil = nil
+        return
+    end
+
+    if P.departureMcpSpeedLastObserved == nil then
+        P.departureMcpSpeedLastObserved = current
+        return
+    end
+
+    local onGround = get(P.airgroundsensor) == def.ON
+    local preflight = P.flightstate == def.FLIGHTSTATEPREFLIGHT
+    local slowEnough = (tonumber(get(P.groundspeed)) or 0) < 45
+    if not (onGround and preflight and slowEnough) then
+        P.departureMcpSpeedLastObserved = current
+        P.departureMcpSpeedCandidate = nil
+        P.departureMcpSpeedCandidateSince = nil
+        P.departureMcpSpeedOwnWriteTarget = nil
+        P.departureMcpSpeedOwnWriteUntil = nil
+        if not onGround then
+            P.departureMcpSpeedPilotOverride = nil
+        end
+        return
+    end
+
+    if P.departureMcpSpeedOwnWriteUntil and now > P.departureMcpSpeedOwnWriteUntil then
+        P.departureMcpSpeedOwnWriteTarget = nil
+        P.departureMcpSpeedOwnWriteUntil = nil
+    end
+
+    if current ~= P.departureMcpSpeedLastObserved then
+        local ownWrite = P.departureMcpSpeedOwnWriteTarget ~= nil
+            and current == P.departureMcpSpeedOwnWriteTarget
+            and P.departureMcpSpeedOwnWriteUntil ~= nil
+            and now <= P.departureMcpSpeedOwnWriteUntil
+
+        if ownWrite then
+            P.departureMcpSpeedOwnWriteTarget = nil
+            P.departureMcpSpeedOwnWriteUntil = nil
+            P.departureMcpSpeedCandidate = nil
+            P.departureMcpSpeedCandidateSince = nil
+        else
+            P.departureMcpSpeedOwnWriteTarget = nil
+            P.departureMcpSpeedOwnWriteUntil = nil
+            P.departureMcpSpeedCandidate = current
+            P.departureMcpSpeedCandidateSince = now
+            if v2 > 0 and current < v2 then
+                if P.departureMcpSpeedPilotOverride ~= nil then
+                    helpers.logInfoTS("DepartureMCPSpeed: pilot override cleared below V2")
+                end
+                P.departureMcpSpeedPilotOverride = nil
+            elseif v2 > 0 then
+                P.clearDepartureMcpSpeedAdvice()
+            end
+        end
+        P.departureMcpSpeedLastObserved = current
+    end
+
+    local override = tonumber(P.departureMcpSpeedPilotOverride)
+    if override and v2 > 0 and override <= v2 then
+        P.departureMcpSpeedPilotOverride = nil
+        override = nil
+    end
+
+    local candidate = tonumber(P.departureMcpSpeedCandidate)
+    if candidate ~= nil then
+        if current ~= candidate then
+            P.departureMcpSpeedCandidate = nil
+            P.departureMcpSpeedCandidateSince = nil
+        elseif v2 > 0 and P.departureMcpSpeedCandidateSince
+            and (now - P.departureMcpSpeedCandidateSince) >= 1 then
+            if candidate > v2 then
+                P.departureMcpSpeedPilotOverride = candidate
+                helpers.logInfoTS(string.format(
+                    "DepartureMCPSpeed: pilot override accepted mcp=%d v2=%d",
+                    candidate,
+                    v2
+                ))
+            else
+                P.departureMcpSpeedPilotOverride = nil
+            end
+            P.departureMcpSpeedCandidate = nil
+            P.departureMcpSpeedCandidateSince = nil
+            P.clearDepartureMcpSpeedAdvice()
+        end
+    end
+end
+
+--------------------------------------------------------------------------------------------------------------
 function P.runOneMainOngoingTask()
     local idx = tonumber(P.ongoingtaskstepindex) or 7
     if idx < 7 or idx > 11 then
@@ -9494,36 +12014,92 @@ function P.runOneMainOngoingTask()
     end
     local holdCurrent = false
 
-    local preflightGateOpen =
-        (get(P.airgroundsensor) == def.ON) and
-        (P.procedureloop1.lock == def.NOPROCEDURE) and
-        (get(P.battery) == def.ON) and
-        (get(P.mainbus) ~= def.OFF) and
-        (P.flightstate == def.FLIGHTSTATEPREFLIGHT) and
-        (get(P.taxilight) == def.OFF)
-
-    local takeoffReadinessGuardOpen =
-        (get(P.airgroundsensor) == def.ON) and
-        (get(P.battery) == def.ON) and
-        (get(P.mainbus) ~= def.OFF) and
-        (P.flightstate == def.FLIGHTSTATEPREFLIGHT) and
-        (get(P.groundspeed) < 45) and
-        (
-            (P.procedureloop1.lock == def.BEFORETAKEOFFPROCEDURE)
-            or ((P.proceduretable[def.BEFORETAKEOFFPROCEDURE] ~= nil) and P.proceduretable[def.BEFORETAKEOFFPROCEDURE].set)
-            or (get(P.positionlights) == def.POSLIGHTSSTROBE)
+    local beforeTaxiDone = (P.proceduretable[def.BEFORETAXIPROCEDURE] ~= nil)
+        and P.proceduretable[def.BEFORETAXIPROCEDURE].set == true
+    local beforeTakeoffDone = (P.proceduretable[def.BEFORETAKEOFFPROCEDURE] ~= nil)
+        and P.proceduretable[def.BEFORETAKEOFFPROCEDURE].set == true
+    local onGround = get(P.airgroundsensor) == def.ON
+    local powered = (get(P.battery) == def.ON) and (get(P.mainbus) ~= def.OFF)
+    local preflight = P.flightstate == def.FLIGHTSTATEPREFLIGHT
+    local slow = (tonumber(get(P.groundspeed)) or 0) < 45
+    local readinessLifecycleEligible = onGround and powered and preflight and slow
+    local takeoffContext = false
+    if readinessLifecycleEligible and beforeTakeoffDone then
+        takeoffContext = (get(P.positionlights) == def.POSLIGHTSSTROBE)
             or P.aircraftonrwy(def.DEPARTURE, 40, 20)
-        )
-    local trimAdviceGuardOpen = preflightGateOpen or takeoffReadinessGuardOpen
+    end
+    local readinessContext = P.takeoffReadinessGuard.evaluateContext({
+        on_ground = onGround,
+        powered = powered,
+        preflight = preflight,
+        slow = slow,
+        no_main_procedure = P.procedureloop1.lock == def.NOPROCEDURE,
+        before_taxi_done = beforeTaxiDone,
+        before_takeoff_done = beforeTakeoffDone,
+        taxi_light_off = get(P.taxilight) == def.OFF,
+        takeoff_context = takeoffContext
+    })
+    local trimTarget = 0
+    local trimCurrent = tonumber(get(P.trimwheel)) or 0
+    local trimMismatch = false
+    local speedTarget = 0
+    local speedCurrent = helpers.roundnumber(tonumber(get(P.mcpspeed)) or 0, 0)
+    local speedPending = false
+    local speedMismatch = false
+    local headingTarget = nil
+    local headingCurrent = helpers.roundnumber(tonumber(get(P.mcpheading)) or 0, 0)
+    local headingMismatch = false
+    local signatures = {
+        trim = "0:0",
+        mcp_speed = "0:0",
+        mcp_heading = "0:0"
+    }
 
+    if readinessContext.open or (beforeTakeoffDone and readinessLifecycleEligible) then
+        local liveTrimTarget = P.getTakeoffTrimAdviceTarget() or 0
+        trimTarget = readinessContext.open and (getLatchedTrimTarget() or liveTrimTarget) or liveTrimTarget
+        trimMismatch = (trimTarget > 0)
+            and not helpers.trimwheel_matches_trim_step(trimCurrent, trimTarget, 0.25)
+        speedTarget = P.getDepartureMcpSpeedTarget()
+        speedPending = P.isDepartureMcpSpeedSelectionPending()
+        speedMismatch = (speedTarget > 0) and (speedTarget ~= speedCurrent) and (not speedPending)
+
+        local depRunwayHeading = P.getDepartureRunwayHeadingMag()
+        if helpers.isvalidicao(get(P.depicao))
+            and helpers.isvalidrwy(get(P.deprwy))
+            and tonumber(depRunwayHeading) then
+            headingTarget = helpers.roundnumber(depRunwayHeading)
+        end
+        headingMismatch = headingTarget ~= nil and headingTarget ~= headingCurrent
+        signatures.trim = tostring(helpers.round_to_step(trimTarget, 0.25) or 0)
+            .. ":" .. tostring(helpers.round_to_step(trimCurrent, 0.25) or 0)
+        signatures.mcp_speed = tostring(speedTarget or 0) .. ":" .. tostring(speedCurrent)
+        signatures.mcp_heading = tostring(headingTarget or 0) .. ":" .. tostring(headingCurrent)
+    end
+
+    if beforeTakeoffDone and readinessLifecycleEligible then
+        P.takeoffReadinessPostState = P.takeoffReadinessGuard.updatePostCompletionState(
+            P.takeoffReadinessPostState,
+            {
+                before_takeoff_done = true,
+                signatures = signatures,
+                matched = {
+                    trim = (trimTarget <= 0) or (not trimMismatch),
+                    mcp_speed = (speedTarget <= 0) or ((not speedPending) and (not speedMismatch)),
+                    mcp_heading = (headingTarget == nil) or (not headingMismatch)
+                }
+            }
+        )
+    elseif not beforeTakeoffDone then
+        P.takeoffReadinessPostState = nil
+    end
+
+    local trimAdviceGuardOpen = readinessContext.open
     if trimAdviceGuardOpen then
         if idx == 7 then
-            local trimTarget = getLatchedTrimTarget() or 0
-            local beforeTakeoffProcedureActive = (P.procedureloop1.lock == def.BEFORETAKEOFFPROCEDURE)
             local trimPopupFeatureEnabled =
                 (P.configvalues[def.CONFIGTRIMADVICEPOPUP] == def.ON)
                 and (P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON)
-            local trimMismatch = (trimTarget > 0) and (not helpers.trimwheel_matches_trim_step(get(P.trimwheel), trimTarget, 0.25) and (get(P.groundspeed) < 45))
             local trimPopupAutoActive =
                 trimPopupFeatureEnabled
                 and trimAdviceGuardOpen
@@ -9534,35 +12110,57 @@ function P.runOneMainOngoingTask()
             else
                 clearTrimAdvicePopupState()
             end
-            if trimMismatch and not beforeTakeoffProcedureActive then
+            if P.takeoffReadinessGuard.allowMismatch(
+                readinessContext.mode,
+                P.takeoffReadinessPostState,
+                "trim",
+                signatures.trim,
+                trimMismatch
+            ) then
                 if ((P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON) and (P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON)) then
                     P.settotrim(trimTarget)
                     local trimText = helpers.format_trim_quarter(trimTarget) or tostring(trimTarget)
-                    P.commandtableentry(def.TEXT, "Trim " .. trimText)
+                    P.commandtableentry(def.TEXT, "Trim " .. trimText, P.takeoffReadinessGuard.SPEECH_KEYS.trim)
                 elseif (P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON) then
                     local trimText = helpers.format_trim_quarter(trimTarget) or tostring(trimTarget)
-                    P.commandtableentry(def.TEXT, "Set Trim " .. trimText)
+                    P.queueConditionalSpeech(P.takeoffReadinessGuard.SPEECH_KEYS.trim, "Set Trim " .. trimText,
+                        function() return P.conditionalTakeoffReadinessPending("trim", trimTarget, signatures.trim) end, "advice")
                 end
             end
         elseif idx == 8 then
-            if ((get(P.v2speed) > 0) and (get(P.v2speed) ~= get(P.mcpspeed)) and (get(P.groundspeed) < 45)) then
+            if P.takeoffReadinessGuard.allowMismatch(
+                readinessContext.mode,
+                P.takeoffReadinessPostState,
+                "mcp_speed",
+                signatures.mcp_speed,
+                speedMismatch
+            ) then
                 if ((P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON) and (P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON)) then
-                    set(P.mcpspeed, get(P.v2speed))
+                    P.setDepartureMcpSpeed(speedTarget)
                 elseif (P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON) then
-                    P.commandtableentry(def.TEXT, "Set M C P Speed " .. helpers.addspaces(get(P.v2speed)))
+                    P.queueConditionalSpeech(
+                        P.takeoffReadinessGuard.SPEECH_KEYS.mcp_speed,
+                        "Set M C P Speed " .. helpers.addspaces(speedTarget),
+                        function() return P.conditionalTakeoffReadinessPending("mcp_speed", speedTarget, signatures.mcp_speed) end, "advice"
+                    )
                 end
             end
         elseif idx == 9 then
-            local headingrounded = nil
-            local depRunwayHeading = P.getDepartureRunwayHeadingMag()
-            if (helpers.isvalidicao(get(P.depicao)) and helpers.isvalidrwy(get(P.deprwy)) and tonumber(depRunwayHeading)) then
-                headingrounded = helpers.roundnumber(depRunwayHeading)
-            end
-            if (headingrounded and (headingrounded ~= get(P.mcpheading)) and (get(P.groundspeed) < 45)) then
+            if P.takeoffReadinessGuard.allowMismatch(
+                readinessContext.mode,
+                P.takeoffReadinessPostState,
+                "mcp_heading",
+                signatures.mcp_heading,
+                headingMismatch
+            ) then
                 if ((P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON) and (P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON)) then
-                    set(P.mcpheading, headingrounded)
+                    set(P.mcpheading, headingTarget)
                 elseif (P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON) then
-                    P.commandtableentry(def.TEXT, "Set M C P Heading " .. helpers.addspaces(helpers.padNumberWithZerosStrict(headingrounded, 3)))
+                    P.queueConditionalSpeech(
+                        P.takeoffReadinessGuard.SPEECH_KEYS.mcp_heading,
+                        "Set M C P Heading " .. helpers.addspaces(helpers.padNumberWithZerosStrict(headingTarget, 3)),
+                        function() return P.conditionalTakeoffReadinessPending("mcp_heading", headingTarget, signatures.mcp_heading) end, "advice"
+                    )
                 end
             end
         end
@@ -9578,8 +12176,11 @@ function P.runOneMainOngoingTask()
         local popupState = P.trimAdvicePopupState
         local popupHoldUntilTs = popupState and tonumber(popupState.holdUntilTs) or 0
         local popupHoldActive = popupHoldUntilTs > getTrimPopupNowSec()
-        if ((not trimAdviceGuardOpen) or (latchedTrimTarget <= 0)) and (not popupHoldActive) then
+        if (latchedTrimTarget <= 0) and (not popupHoldActive) then
             P._trimAdvicePopupPinned = false
+            clearTrimTargetLatch()
+            clearTrimAdvicePopupState()
+        elseif (not trimAdviceGuardOpen) and (not P._trimAdvicePopupPinned) and (not popupHoldActive) then
             clearTrimTargetLatch()
             clearTrimAdvicePopupState()
         elseif (not trimPopupAllowed) and (not P._trimAdvicePopupPinned) and (not popupHoldActive) then
@@ -9601,20 +12202,63 @@ function P.runOneMainOngoingTask()
                 (fmsPhase == def.FMSFLIGHTPHASE_DESCENT or fmsPhase == def.FMSFLIGHTPHASE_APPROACH) and
                 radioAltitude and (radioAltitude > def.ROUTE_ENDS_EARLY_APPROACH_MIN_RA_FT))
         local mcpAlt = get(P.mcpaltitude) or 0
+        local pauseTodCruiseContext = aircraftInAir
+            and (P.flightstate == def.FLIGHTSTATECRUISE)
+            and (fmsPhase == def.FMSFLIGHTPHASE_CRUISE)
+        local now = os.time()
+        local todNumber = tonumber(todDistance)
+        local recentPositiveTod =
+            (P.descentLastPositiveTodSeenAt ~= nil) and
+            ((now - P.descentLastPositiveTodSeenAt) <= def.DESCENT_TRIGGER_RECENT_TOD_SEC) and
+            ((P.descentLastPositiveTodDistance or 0) > 1)
+        local postTodContext = aircraftInAir and (
+            (P.flightstate == def.FLIGHTSTATEAPPROACH) or
+            (todNumber ~= nil and todNumber >= 0 and todNumber <= 1 and recentPositiveTod)
+        )
+        local arrivalSetupIncomplete = P.updateArrivalSetupMonitor({
+            aircraft_in_air = aircraftInAir,
+            pre_tod_eligible = pauseTodCruiseContext,
+            post_tod_eligible = postTodContext,
+            tod_distance_nm = todNumber,
+            ground_speed_kt = tonumber(get(P.groundspeed))
+        })
 
         if P.pauseTodMonitorActive then
-            if get(P.pausetod) ~= def.ON then
+            if not pauseTodCruiseContext then
+                helpers.logInfoTS(string.format(
+                    "PauseTODMonitor: disarmed outside cruise flightstate=%s fmsPhase=%s",
+                    tostring(P.flightstate),
+                    tostring(fmsPhase)
+                ))
                 P.pauseTodMonitorActive = false
                 P.pauseTodMcpAltAtPrompt = nil
-            elseif (type(P.pauseTodMcpAltAtPrompt) == "number") and (math.abs(mcpAlt - P.pauseTodMcpAltAtPrompt) >= 100) then
+            elseif get(P.pausetod) ~= def.ON then
+                helpers.logInfoTS(string.format(
+                    "PauseTODMonitor: disarmed pause_td=%s tod=%.2f mcp=%.0f",
+                    tostring(get(P.pausetod)),
+                    tonumber(todDistance) or -1,
+                    tonumber(mcpAlt) or -1
+                ))
+                P.pauseTodMonitorActive = false
+                P.pauseTodMcpAltAtPrompt = nil
+            elseif P.pauseTodGuard.isMcpLowered(P.pauseTodMcpAltAtPrompt, mcpAlt)
+                and P.pauseTodGuard.isMcpDescentSelected(mcpAlt, get(P.fmccruisealt), P.pauseTodMcpAltAtPrompt) then
+                helpers.logInfoTS(string.format(
+                    "PauseTODMonitor: descent MCP accepted baseline=%.0f current=%.0f delta=%.0f tod=%.2f; pause_td disabled temporarily",
+                    P.pauseTodMcpAltAtPrompt,
+                    tonumber(mcpAlt) or -1,
+                    P.pauseTodMcpAltAtPrompt - (tonumber(mcpAlt) or 0),
+                    tonumber(todDistance) or -1
+                ))
                 set(P.pausetod, def.OFF)
-                P.pauseTodAutoDisabled = true
+                P.setPauseTodAutoDisabled(true, P.pauseTodMcpAltAtPrompt)
                 P.pauseTodMonitorActive = false
                 P.pauseTodMcpAltAtPrompt = nil
             end
         end
 
-        if aircraftInAir and routeMayEndEarlyEligible and not suppressDiscoWarnings then
+        if aircraftInAir and routeMayEndEarlyEligible and not suppressDiscoWarnings
+            and not arrivalSetupIncomplete then
             if (type(todDistance) == "number") and (todDistance <= 0) then
                 local remainingDistance, _, onRoute = helpers.getRemainingRouteDistance(
                     get(P.fmslegs),
@@ -9648,7 +12292,8 @@ function P.runOneMainOngoingTask()
             resetRouteMayEndEarlyCandidate(true)
         end
 
-        if todDistance and todDistance > 0 and aircraftInAir and not suppressDiscoWarnings then
+        if todDistance and todDistance > 0 and aircraftInAir and not suppressDiscoWarnings
+            and not arrivalSetupIncomplete then
             local discontinuity = helpers.detectFMSDiscontinuity(
                 get(P.fmslegs),
                 get(P.fmslegslat),
@@ -9665,10 +12310,12 @@ function P.runOneMainOngoingTask()
 
                 if (get(P.fmccruisealt) or 0) > 0 then
                     if todDistance <= 10 and not P.todDiscontinuityWarned10 then
-                        P.commandtableentry(def.TEXT, "Warning: Route still contains a Discontinuity" .. prevLegText .. " about 10 nautical miles before Top of Descent")
+                        P.queueOngoingAdvice("route", "Warning: Route still contains a Discontinuity" .. prevLegText .. " about 10 nautical miles before Top of Descent",
+                            { kind = "discontinuity", limit = 10, previous = tostring(discontinuity.previous or ""), route = P.conditionalRouteContext() }, "warning:tod_discontinuity")
                         P.todDiscontinuityWarned10 = true
                     elseif todDistance <= 30 and not P.todDiscontinuityWarned30 then
-                        P.commandtableentry(def.TEXT, "Warning: Route still contains a Discontinuity" .. prevLegText .. " about 30 nautical miles before Top of Descent")
+                        P.queueOngoingAdvice("route", "Warning: Route still contains a Discontinuity" .. prevLegText .. " about 30 nautical miles before Top of Descent",
+                            { kind = "discontinuity", limit = 30, previous = tostring(discontinuity.previous or ""), route = P.conditionalRouteContext() }, "warning:tod_discontinuity")
                         P.todDiscontinuityWarned30 = true
                     end
                 end
@@ -9682,13 +12329,7 @@ function P.runOneMainOngoingTask()
                 P.todDiscontinuityWarned10 = false
             end
 
-            local routeCheckEligible =
-                (P.flightstate == def.FLIGHTSTATECRUISE) or
-                (P.flightstate == def.FLIGHTSTATEAPPROACH)
-
-            local routeWarningTolerance = 5
-
-            if routeCheckEligible and todDistance and todDistance > routeWarningTolerance then
+            if pauseTodCruiseContext then
                 local remainingDistance, _, onRoute = helpers.getRemainingRouteDistance(
                     get(P.fmslegs),
                     get(P.fmslegslat),
@@ -9696,57 +12337,86 @@ function P.runOneMainOngoingTask()
                     get(P.aircraftlatpos),
                     get(P.aircraftlonpos)
                 )
-
-                local hasRemaining = remainingDistance and remainingDistance > 0 and onRoute == true
                 local distDest = get(P.distdest)
-                local hasDestDistance = distDest and distDest > 0
+                local result = P.routeWarningGuard.evaluatePositiveTodSample({
+                    eligible = true,
+                    tod_distance_nm = todDistance,
+                    destination_distance_nm = distDest,
+                    remaining_distance_nm = remainingDistance,
+                    on_route = onRoute == true,
+                    previous_tod_distance_nm = P.routeEndsBeforeTodLastTod,
+                    previous_destination_distance_nm = P.routeEndsBeforeTodLastDistDest,
+                    previous_reference_distance_nm = P.routeEndsBeforeTodLastReference,
+                    warning_diff_nm = def.ROUTE_ENDS_BEFORE_TOD_DIFF_NM,
+                    reset_diff_nm = def.ROUTE_ENDS_BEFORE_TOD_RESET_DIFF_NM,
+                    max_rise_nm = def.ROUTE_ENDS_BEFORE_TOD_MAX_RISE_NM
+                })
 
-                if hasRemaining then
-                    if todDistance > (remainingDistance + routeWarningTolerance) then
-                        if not P.routeEndsBeforeTodWarned then
-                            P.commandtableentry(def.TEXT, "Warning: Route may end before Top of Descent, check Arrival setup")
-                            P.routeEndsBeforeTodWarned = true
-                        end
-                    elseif P.routeEndsBeforeTodWarned and todDistance <= (remainingDistance + routeWarningTolerance * 0.2) then
-                        P.routeEndsBeforeTodWarned = false
-                    end
-                elseif hasDestDistance then
-                    if todDistance > (distDest + routeWarningTolerance) then
-                        if not P.routeEndsBeforeTodWarned then
-                            P.commandtableentry(def.TEXT, "Warning: Route may end before Top of Descent, check Arrival setup")
-                            P.routeEndsBeforeTodWarned = true
-                        end
-                    elseif P.routeEndsBeforeTodWarned and todDistance <= (distDest + routeWarningTolerance * 0.2) then
-                        P.routeEndsBeforeTodWarned = false
-                    end
+                if result.tod_distance_nm and result.destination_distance_nm and result.reference_distance_nm then
+                    P.routeEndsBeforeTodLastTod = result.tod_distance_nm
+                    P.routeEndsBeforeTodLastDistDest = result.destination_distance_nm
+                    P.routeEndsBeforeTodLastReference = result.reference_distance_nm
                 else
-                    P.routeEndsBeforeTodWarned = false
+                    P.routeEndsBeforeTodLastTod = nil
+                    P.routeEndsBeforeTodLastDistDest = nil
+                    P.routeEndsBeforeTodLastReference = nil
+                end
+
+                if result.status == "candidate" then
+                    P.updateRouteEndsBeforeTodCandidate(result, fmsPhase)
+                elseif result.status == "clear" then
+                    P.resetRouteEndsBeforeTodCandidate(true, false)
+                else
+                    P.resetRouteEndsBeforeTodCandidate(false, false)
                 end
             else
-                P.routeEndsBeforeTodWarned = false
+                P.resetRouteEndsBeforeTodCandidate(true, true)
             end
         else
             P.todDiscontinuityWarned30 = false
             P.todDiscontinuityWarned10 = false
-            P.routeEndsBeforeTodWarned = false
+            P.resetRouteEndsBeforeTodCandidate(true, true)
         end
 
-        if (P.flightstate == def.FLIGHTSTATECRUISE) and (get(P.fmsflightphase) == def.FMSFLIGHTPHASE_CRUISE) and not suppressDiscoWarnings then
+        if pauseTodCruiseContext and not suppressDiscoWarnings then
             local todDistanceForMcpAdvice = tonumber(get(P.vnavtoddist)) or 0
             local fmcCruiseAlt = tonumber(get(P.fmccruisealt)) or 0
             local fmcCruiseRounded = helpers.roundnumber(fmcCruiseAlt / 100, 0) * 100
-            local withinTolerance = (fmcCruiseAlt > 0) and (mcpAlt >= (fmcCruiseRounded - 100))
-            if withinTolerance and (todDistanceForMcpAdvice > 0) and (todDistanceForMcpAdvice < 20) then
+            local mcpIntentBaseline = P.pauseTodMcpAltAtPrompt or P.pauseTodAutoDisableMcpBaseline
+            local withinTolerance = P.pauseTodGuard.needsMcpDescentReset(mcpAlt, fmcCruiseAlt, mcpIntentBaseline)
+            local nearTod = (todDistanceForMcpAdvice > 0) and (todDistanceForMcpAdvice < 20)
+            local mcpDescentSelected = P.pauseTodGuard.isMcpDescentSelected(mcpAlt, fmcCruiseAlt, mcpIntentBaseline)
+            if nearTod and mcpDescentSelected and (get(P.pausetod) == def.ON) and (not P.pauseTodAutoDisabled) then
+                helpers.logInfoTS(string.format(
+                    "PauseTODMonitor: preselected descent MCP accepted cruise=%.0f current=%.0f delta=%.0f tod=%.2f; pause_td disabled temporarily",
+                    fmcCruiseRounded,
+                    tonumber(mcpAlt) or -1,
+                    fmcCruiseRounded - (tonumber(mcpAlt) or 0),
+                    todDistanceForMcpAdvice
+                ))
+                set(P.pausetod, def.OFF)
+                P.setPauseTodAutoDisabled(true)
+                P.pauseTodMonitorActive = false
+                P.pauseTodMcpAltAtPrompt = nil
+                P.pauseTodGuardCycleComplete = false
+                resetVoiceAdviceRepeatState(P.todResetMcpAdviceState)
+            elseif withinTolerance and nearTod then
                 local queueTodAdvice, todAdviceReason = shouldQueueStandaloneVoiceAdvice(
                     P.todResetMcpAdviceState,
                     "TOD_RESET_MCP_ALTITUDE",
                     "Approaching Top of Descent, Reset M C P Altitude"
                 )
                 if queueTodAdvice then
-                    P.commandtableentry(def.TEXT, "Approaching Top of Descent, Reset M C P Altitude")
+                    P.queueOngoingAdvice("tod_mcp_altitude", "Approaching Top of Descent, Reset M C P Altitude", { target = fmcCruiseAlt })
                     if (get(P.pausetod) == def.ON) and (not P.pauseTodAutoDisabled) and (not P.pauseTodMonitorActive) then
                         P.pauseTodMonitorActive = true
                         P.pauseTodMcpAltAtPrompt = mcpAlt
+                        P.pauseTodGuardCycleComplete = false
+                        helpers.logInfoTS(string.format(
+                            "PauseTODMonitor: armed baseline=%.0f tod=%.2f",
+                            tonumber(mcpAlt) or -1,
+                            tonumber(todDistanceForMcpAdvice) or -1
+                        ))
                     end
                 elseif todAdviceReason == "max-reached" then
                     holdCurrent = true
@@ -9822,27 +12492,85 @@ function P.runOneMainOngoingTask()
 end
 
 --------------------------------------------------------------------------------------------------------------
+function P.resetCruiseAltitudeGuard()
+    if P.cruiseAltMismatchKey ~= nil then
+        P.clearYalQueuedSpeech(def.CRUISE_ALT_MISMATCH_SPEECH_KEY)
+    end
+    P.cruiseAltMismatchKey = nil
+    P.cruiseAltMismatchFirstSeenAt = nil
+    P.cruiseAltMismatchLastWarnAt = nil
+end
+
+function P.updateCruiseAltitudeGuard()
+    local flightState = P.flightstate or 0
+    local fmsPhase = get(P.fmsflightphase) or 0
+    local currentAlt = tonumber(get(P.altitude)) or 0
+    local lowAirspaceAlt = tonumber(P.configvalues[def.CONFIGLOWEAIRSPACEALT]) or 0
+    local fmcCruiseAlt = helpers.roundnumber((tonumber(get(P.fmccruisealt)) or 0) / 100, 0) * 100
+    local mcpAlt = helpers.roundnumber((tonumber(get(P.mcpaltitude)) or 0) / 100, 0) * 100
+    local verticalSpeed = tonumber(get(P.verticalspeed))
+    local climbOrCruise =
+        (flightState == def.FLIGHTSTATECLIMB) or
+        (flightState == def.FLIGHTSTATECRUISE) or
+        (fmsPhase == def.FMSFLIGHTPHASE_CLIMB) or
+        (fmsPhase == def.FMSFLIGHTPHASE_CRUISE) or
+        (fmsPhase == def.FMSFLIGHTPHASE_CRZ_CLB)
+
+    -- A selected intermediate altitude is not a missed cruise level until the aircraft levels there.
+    local guardEligible = get(P.airgroundsensor) == def.OFF
+        and climbOrCruise
+        and flightState < def.FLIGHTSTATEAPPROACH
+        and fmsPhase < def.FMSFLIGHTPHASE_CRZ_DES
+        and fmcCruiseAlt > lowAirspaceAlt and fmcCruiseAlt < math.huge
+        and mcpAlt > lowAirspaceAlt and mcpAlt < math.huge
+        and currentAlt > lowAirspaceAlt
+        and (fmcCruiseAlt - mcpAlt) >= def.CRUISE_ALT_MISMATCH_MIN_GAP_FT
+        -- Small holding errors must not erase a full 100-foot target mismatch.
+        and helpers.roundnumber(currentAlt / 100, 0) * 100 < fmcCruiseAlt
+        and math.abs(currentAlt - mcpAlt) <= def.CRUISE_ALT_MISMATCH_LEVEL_BAND_FT
+        and verticalSpeed ~= nil
+        and math.abs(verticalSpeed) <= def.CRUISE_ALT_MISMATCH_MAX_VS_FPM
+
+    if not guardEligible then
+        P.resetCruiseAltitudeGuard()
+        return
+    end
+
+    local mismatchKey = tostring(fmcCruiseAlt) .. ":" .. tostring(mcpAlt)
+    local now = os.time()
+    if P.cruiseAltMismatchKey ~= mismatchKey
+        or P.cruiseAltMismatchFirstSeenAt == nil
+        or now < P.cruiseAltMismatchFirstSeenAt
+        or (P.cruiseAltMismatchLastWarnAt ~= nil and now < P.cruiseAltMismatchLastWarnAt) then
+        P.resetCruiseAltitudeGuard()
+        P.cruiseAltMismatchKey = mismatchKey
+        P.cruiseAltMismatchFirstSeenAt = now
+    end
+
+    if (now - P.cruiseAltMismatchFirstSeenAt) < def.CRUISE_ALT_MISMATCH_GRACE_SEC then
+        return
+    end
+    if P.cruiseAltMismatchLastWarnAt ~= nil
+        and (now - P.cruiseAltMismatchLastWarnAt) < def.CRUISE_ALT_MISMATCH_REPEAT_SEC then
+        return
+    end
+
+    local message = "Check M C P altitude. Planned cruise altitude is " .. helpers.addspaces(fmcCruiseAlt) .. " feet. M C P altitude is " .. helpers.addspaces(mcpAlt) .. " feet."
+    local vnavAltActive = get(P.apvnavaltmode) == def.ON
+    if vnavAltActive then
+        message = "V N A V Alt active. " .. message
+    end
+    helpers.logInfoTS(string.format("CruiseAltGuard: fmc=%d mcp=%d alt=%.0f vs=%.0f vnavAlt=%s", fmcCruiseAlt, mcpAlt, currentAlt, verticalSpeed, tostring(vnavAltActive)))
+    P.queueOngoingAdvice("cruise_altitude", message, { target = fmcCruiseAlt, mcp = mcpAlt }, def.CRUISE_ALT_MISMATCH_SPEECH_KEY)
+    P.cruiseAltMismatchLastWarnAt = now
+end
+
+--------------------------------------------------------------------------------------------------------------
 function P.ongoingtasks()
 
     P.updateAutoUnicomGroundEvents()
     P.updateAutoUnicomAirborneEvent()
     P.updateAutoUnicomCruiseEvent()
-
-    local current_level = sasl.getLogLevel()
-
-    if current_level ~= P.lastPolledDebugLevel then
-
-        set(P.debugLevelDataref, current_level)
-        if P.xluaLoggingEnabled then
-            set(P.xluaLoggingEnabled, current_level == LOG_DEBUG and 1 or 0)
-        end
-        if P.hoppie and P.hoppie.debug_level and isProperty(P.hoppie.debug_level) then
-            local hop_level = current_level == LOG_DEBUG and 3 or 1
-            set(P.hoppie.debug_level, hop_level)
-        end
-        P.lastPolledDebugLevel = current_level
-        sasl.logDebug("Debug level change detected by poll. Saved to dataref: " .. current_level)
-    end
 
     checkAutoRestart()
     checkHoppieVoiceMessages()
@@ -9850,6 +12578,7 @@ function P.ongoingtasks()
     P.checkDragRequiredAdvice()
     P.checkSpeedbrakeForgotten()
     maybeRequestTrimAdvicePopupForGroundTrim()
+    P.updateDepartureNavSetup()
 
     if (P.updatemetartimer == nil) then
         P.updatemetartimer = sasl.createTimer()
@@ -9883,66 +12612,42 @@ function P.ongoingtasks()
         P.runwayFrictionSeen = nil
     end
 
-    if ((P.apgoaroundtemp ~= get(P.apgoaround)) and (get(P.apgoaround) == def.ON)) then
-
-        local aircraftOnGround = (get(P.airgroundsensor) == def.ON)
-        local radioAlt = get(P.radioaltitude) or 0
-        if (P.flightstate == def.FLIGHTSTATEAPPROACH) and not aircraftOnGround and (radioAlt < 2500) then
-            -- Trigger dedicated Go-Around procedure if loop is free
-            local gaLoopIndex = P.proceduretable[def.GOAROUNDPROCEDURE].loop
-            if P.loopStateTables[gaLoopIndex] and P.loopStateTables[gaLoopIndex].lock == def.NOPROCEDURE then
-                helpers.logInfoTS("Go Around: triggering Go Around procedure on Loop " .. tostring(gaLoopIndex) .. ".")
-                P.triggerprocedure(def.GOAROUNDPROCEDURE)
-            else
-                helpers.logInfoTS("Go Around: Go Around procedure not triggered (loop busy).")
-            end
-        else
-            sasl.logDebug("Go Around detected but conditions not met (state/air/alt).")
-        end
-
-        P.apgoaroundtemp = get(P.apgoaround)
-    end
-
-    local todDistanceQuit = get(P.vnavtoddist)
-    local todEligibleQuit =
-        (P.pauseTodMonitorActive == true) and
-        (get(P.airgroundsensor) == def.OFF) and
-        (type(todDistanceQuit) == "number") and
-        (todDistanceQuit > 0) and
-        (todDistanceQuit <= 5)
-    if ((get(P.pausetod) == def.ON) and (P.configvalues[def.CONFIGTODPAUSEQUITTIME] ~= 9999) and todEligibleQuit) then
-        if (get(P.simpaused) == def.ON) then
-            if (P.pausetodtimer == nil) then
-                P.pausetodtimer = sasl.createTimer()
-                sasl.startTimer(P.pausetodtimer)
-            elseif (sasl.getElapsedSeconds(P.pausetodtimer) > P.configvalues[def.CONFIGTODPAUSEQUITTIME]) then
-                if not P.isautosaveblockedbycrash() then
-                    helpers.command_once("laminar/B738/tab/save_flight" .. tostring(getAutoSaveSlot()))
+    local apGoAroundNow = get(P.apgoaround)
+    if P.apgoaroundtemp ~= apGoAroundNow then
+        if apGoAroundNow == def.ON then
+            local aircraftOnGround = (get(P.airgroundsensor) == def.ON)
+            local radioAlt = get(P.radioaltitude) or 0
+            if (P.flightstate == def.FLIGHTSTATEAPPROACH) and not aircraftOnGround and (radioAlt < 2500) then
+                P.notifyAutoUnicomGoAround()
+                local gaLoopIndex = P.proceduretable[def.GOAROUNDPROCEDURE].loop
+                local gaLoop = P.loopStateTables[gaLoopIndex]
+                if gaLoop and gaLoop.lock ~= def.NOPROCEDURE and gaLoop.lock ~= def.GOAROUNDPROCEDURE then
+                    local preemptedProcId = gaLoop.lock
+                    helpers.logInfoTS(
+                        "Go Around: immediately stopping procedure on Loop " .. tostring(gaLoopIndex) ..
+                        " (ID: " .. tostring(preemptedProcId) .. ").")
+                    P.clearProcedureQueuedSpeech(gaLoop, "family")
+                    P.stopChildProceduresForParent(gaLoopIndex, preemptedProcId, false)
+                    P.stopParentProcedureForChild(gaLoopIndex, gaLoop, false)
+                    P.resetLoopState(gaLoop)
+                    gaLoop.lock = def.NOPROCEDURE
+                    P.saveLoopState(gaLoop, gaLoopIndex)
                 end
-                helpers.command_once("sim/operation/quit")
-            end
-        elseif (P.pausetodtimer ~= nil) then
-            sasl.stopTimer(P.pausetodtimer)
-            P.pausetodtimer = nil
-        end
-    elseif (P.pausetodtimer ~= nil) then
-        sasl.stopTimer(P.pausetodtimer)
-        P.pausetodtimer = nil
-    end
 
-    if not isPeriodicAutoSaveDisabled() then
-        if (P.savetimer == nil) then
-            P.savetimer = sasl.createTimer()
-            sasl.startTimer(P.savetimer)
-        elseif (sasl.getElapsedSeconds(P.savetimer) > P.configvalues[def.CONFIGSAVETIME]) then
-            if not P.isautosaveblockedbycrash() then
-                helpers.command_once("laminar/B738/tab/save_flight" .. tostring(getAutoSaveSlot()))
+                if gaLoop and gaLoop.lock == def.NOPROCEDURE then
+                    helpers.logInfoTS("Go Around: triggering Go Around procedure on Loop " .. tostring(gaLoopIndex) .. ".")
+                    if P.triggerprocedure(def.GOAROUNDPROCEDURE) then
+                        P.forceImmediateCycle = true
+                    end
+                else
+                    helpers.logInfoTS("Go Around: Go Around procedure already active or unavailable.")
+                end
+            else
+                sasl.logDebug("Go Around detected but conditions not met (state/air/alt).")
             end
-            sasl.startTimer(P.savetimer)
         end
-    elseif (P.savetimer ~= nil) then
-        sasl.stopTimer(P.savetimer)
-        P.savetimer = nil
+
+        P.apgoaroundtemp = apGoAroundNow
     end
 
     local headingSyncInterval = 0
@@ -10001,11 +12706,11 @@ function P.ongoingtasks()
     if (get(P.airgroundsensor) == def.ON) and (groundspeed > 45) and (not raasCoversTaxiwayTakeoff) then
         -- Departure taxi: warn if fast while not yet on the departure runway.
         if (P.flightstate == def.FLIGHTSTATEPREFLIGHT) and (not onDepartureRunway) then
-            P.commandtableentry(def.TEXT, "Monitor Taxi Speed")
+            P.queueOngoingAdvice("taxi_speed", "Monitor Taxi Speed")
         end
         -- Arrival taxi: warn if fast after vacating/misaligned from the landing runway.
         if (P.flightstate == def.FLIGHTSTATETAXITOGATE) and onArrivalRunway then
-            P.commandtableentry(def.TEXT, "Monitor Taxi Speed")
+            P.queueOngoingAdvice("taxi_speed", "Monitor Taxi Speed")
         end
     end
 
@@ -10027,7 +12732,7 @@ function P.ongoingtasks()
                 elseif fmcCruiseAlt > 0 then
                     message = message .. ". Planned cruise altitude is " .. fmcCruiseAlt .. " feet."
                 end
-                P.commandtableentry(def.TEXT, message)
+                P.queueOngoingAdvice("climb_leveloff", message, { target = fmcCruiseAlt }, "warning:climb_leveloff")
                 sasl.startTimer(P.altitudetimer)
             end
         elseif (P.altitudetimer ~= nil) then
@@ -10039,149 +12744,14 @@ function P.ongoingtasks()
         P.altitudetimer = nil
     end
 
-    do
-        local inAir = (get(P.airgroundsensor) == def.OFF)
-        local flightState = P.flightstate or 0
-        local fmsPhase = get(P.fmsflightphase) or 0
-        local currentAlt = get(P.altitude) or 0
-        local lowAirspaceAlt = tonumber(P.configvalues[def.CONFIGLOWEAIRSPACEALT] or 0) or 0
-        local fmcCruiseAlt = helpers.roundnumber((get(P.fmccruisealt) or 0) / 100, 0) * 100
-        local mcpAlt = helpers.roundnumber((get(P.mcpaltitude) or 0) / 100, 0) * 100
-        local cruiseGap = fmcCruiseAlt - mcpAlt
-        local likelyTypoMismatch =
-            (fmcCruiseAlt > lowAirspaceAlt) and
-            (mcpAlt > lowAirspaceAlt) and
-            (cruiseGap >= (def.CRUISE_ALT_MISMATCH_FT - def.CRUISE_ALT_MISMATCH_TOLERANCE_FT)) and
-            (cruiseGap <= (def.CRUISE_ALT_MISMATCH_FT + def.CRUISE_ALT_MISMATCH_TOLERANCE_FT))
-        local climbOrCruise =
-            (flightState == def.FLIGHTSTATECLIMB) or
-            (flightState == def.FLIGHTSTATECRUISE) or
-            (fmsPhase == def.FMSFLIGHTPHASE_CLIMB) or
-            (fmsPhase == def.FMSFLIGHTPHASE_CRUISE) or
-            (fmsPhase == def.FMSFLIGHTPHASE_CRZ_CLB)
-        local nearSelectedLevel = currentAlt >= math.max(lowAirspaceAlt, mcpAlt - def.CRUISE_ALT_MISMATCH_ARM_BAND_FT)
-        local vnavAltActive = (get(P.apvnavaltmode) == def.ON)
-        local guardEligible = inAir and climbOrCruise and likelyTypoMismatch and nearSelectedLevel
-
-        if guardEligible then
-            local mismatchKey = tostring(fmcCruiseAlt) .. ":" .. tostring(mcpAlt)
-            local now = os.time()
-            if P.cruiseAltMismatchKey ~= mismatchKey then
-                P.cruiseAltMismatchKey = mismatchKey
-                P.cruiseAltMismatchFirstSeenAt = now
-                P.cruiseAltMismatchLastWarnAt = nil
-                P.cruiseAltMismatchVnavAltWarned = false
-            elseif P.cruiseAltMismatchFirstSeenAt == nil then
-                P.cruiseAltMismatchFirstSeenAt = now
-            end
-
-            local shouldWarn = false
-            local urgentWarn = false
-            if vnavAltActive and (not P.cruiseAltMismatchVnavAltWarned) then
-                shouldWarn = true
-                urgentWarn = true
-            elseif (P.cruiseAltMismatchFirstSeenAt ~= nil) and ((now - P.cruiseAltMismatchFirstSeenAt) >= def.CRUISE_ALT_MISMATCH_GRACE_SEC) then
-                if (P.cruiseAltMismatchLastWarnAt == nil) or ((now - P.cruiseAltMismatchLastWarnAt) >= def.CRUISE_ALT_MISMATCH_REPEAT_SEC) then
-                    shouldWarn = true
-                end
-            end
-
-            if shouldWarn then
-                local message
-                if urgentWarn then
-                    message = "V N A V Alt active. Check M C P altitude. Planned cruise altitude is " .. helpers.addspaces(fmcCruiseAlt) .. " feet. M C P altitude is " .. helpers.addspaces(mcpAlt) .. " feet."
-                    P.cruiseAltMismatchVnavAltWarned = true
-                else
-                    message = "Check M C P altitude. Planned cruise altitude is " .. helpers.addspaces(fmcCruiseAlt) .. " feet. M C P altitude is " .. helpers.addspaces(mcpAlt) .. " feet."
-                end
-                helpers.logInfoTS(string.format("CruiseAltGuard: fmc=%d mcp=%d alt=%d vnavAlt=%s", fmcCruiseAlt, mcpAlt, currentAlt, tostring(vnavAltActive)))
-                P.commandtableentry(def.TEXT, message)
-                P.cruiseAltMismatchLastWarnAt = now
-            end
-        else
-            P.cruiseAltMismatchKey = nil
-            P.cruiseAltMismatchFirstSeenAt = nil
-            P.cruiseAltMismatchLastWarnAt = nil
-            P.cruiseAltMismatchVnavAltWarned = false
-        end
-    end
+    P.updateCruiseAltitudeGuard()
 
     local airGroundSensor = get(P.airgroundsensor)
     if airGroundSensor ~= nil and airGroundSensor == def.ON and P.flightstate == def.FLIGHTSTATEPREFLIGHT then
-
-        if P.procedureloop1 and P.procedureloop1.lock == def.NOPROCEDURE then
-            local voiceAdviceSetting = P.configvalues and P.configvalues[def.CONFIGVOICEADVICEONLY]
-            if voiceAdviceSetting == def.ON then
-
-                local battery = get(P.battery)
-                local posLights = get(P.positionlights)
-                local parkBrakeSet = helpers.isParkingBrakeSet()
-                local starter1 = get(P.starter1pos)
-                local starter2 = get(P.starter2pos)
-                local beaconLights = get(P.beaconlights)
-                local leftTankL = get(P.lefttanklswitch)
-                local leftTankR = get(P.lefttankrswitch)
-                local rightTankL = get(P.righttanklswitch)
-                local rightTankR = get(P.righttankrswitch)
-                local packL = get(P.packlpos)
-                local packR = get(P.packrpos)
-                local apuBleed = get(P.bleedairapupos)
-                local isolValve = get(P.isolvalvepos)
-                local eng1N2 = get(P.eng1n2percent)
-                local eng2N2 = get(P.eng2n2percent)
-                local mixture1 = get(P.mixture1pos)
-                local mixture2 = get(P.mixture2pos)
-                local apuStatus = P.apurunning()
-                local gen1 = get(P.gen1pos)
-                local gen2 = get(P.gen2pos)
-                local apuPowerBus1 = get(P.apupowerbus1)
-                local apuPowerBus2 = get(P.apupowerbus2)
-                local sourceOff1 = get(P.announcsourceoff1)
-                local sourceOff2 = get(P.announcsourceoff2)
-                local enginesRunningBoth = P.enginesrunning(P.BOTH)
-                local bleed1 = get(P.bleedair1pos)
-                local bleed2 = get(P.bleedair2pos)
-                local apuSupplyingPower = ((apuPowerBus1 == def.ON) and (sourceOff1 == def.OFF))
-                    or ((apuPowerBus2 == def.ON) and (sourceOff2 == def.OFF))
-                local normalBleedConfig = enginesRunningBoth and (bleed1 == def.ON) and (bleed2 == def.ON)
-                    and (apuBleed == def.OFF)
-                    and (isolValve == def.ISOLVALVEAUTO)
-                local engineGenPowerReady = (gen1 == def.ON) and (gen2 == def.ON)
-                local beforeTaxiDone = (P.proceduretable[def.BEFORETAXIPROCEDURE] ~= nil) and P.proceduretable[def.BEFORETAXIPROCEDURE].set
-
-                if battery == def.ON and posLights ~= nil and posLights ~= def.POSLIGHTSSTEADY and parkBrakeSet and (not beforeTaxiDone) then
-                    P.commandtableentry(def.TEXT, "Set Position Lights Steady")
-                elseif ((starter1 == def.GROUND or starter2 == def.GROUND)) and beaconLights == def.OFF then
-                    P.commandtableentry(def.TEXT, "Set Collision Lights On")
-                elseif (apuStatus ~= nil and apuStatus > def.APUOFF and leftTankL == def.OFF) then
-                    P.commandtableentry(def.TEXT, "Set Left After Fuel Pump On for A P U")
-                elseif ((starter1 == def.GROUND or starter2 == def.GROUND)) and (leftTankL == def.OFF or leftTankR == def.OFF or rightTankL == def.OFF or rightTankR == def.OFF) then
-                    P.commandtableentry(def.TEXT, "Set Wing Tank Fuel Pumps On")
-                elseif ((starter1 == def.GROUND or starter2 == def.GROUND)) and (packL ~= nil and packL ~= def.PACKOFF or packR ~= nil and packR ~= def.PACKOFF) then
-                    P.commandtableentry(def.TEXT, "Set Both Packs Off")
-                elseif ((starter1 == def.GROUND or starter2 == def.GROUND)) and apuBleed ~= nil and apuBleed ~= def.ON then
-                    P.commandtableentry(def.TEXT, "Set A P U Bleed Air On")
-                elseif starter2 == def.GROUND and isolValve ~= nil and isolValve ~= def.ISOLVALVEOPEN then
-                    P.commandtableentry(def.TEXT, "Set Isolation Valve Open")
-                elseif starter1 == def.GROUND and eng1N2 ~= nil and eng1N2 > 25 and mixture1 == def.OFF then
-                    P.commandtableentry(def.TEXT, "Engine 1 N 2 at 25 Percent")
-                elseif starter2 == def.GROUND and eng2N2 ~= nil and eng2N2 > 25 and mixture2 == def.OFF then
-                    P.commandtableentry(def.TEXT, "Engine 2 N 2 at 25 Percent")
-                elseif apuStatus ~= nil and apuStatus == def.APUOFFBUS and gen1 == def.OFF and gen2 == def.OFF then -- Corrected gen1/gen2 check
-                    P.commandtableentry(def.TEXT, "Switch A P U Generator On")
-                elseif (apuBleed == def.OFF and apuStatus ~= nil and apuStatus > def.APUSTARTED and enginesRunningBoth ~= nil and ((not enginesRunningBoth) or (enginesRunningBoth and bleed1 == def.OFF and bleed2 == def.OFF))) then
-                    P.commandtableentry(def.TEXT, "Set A P U Bleedair On")
-                elseif (isolValve ~= nil and isolValve ~= def.ISOLVALVEOPEN and apuStatus ~= nil and apuStatus > def.APUSTARTED and enginesRunningBoth ~= nil and not(enginesRunningBoth and bleed2 == def.ON)) then
-                    P.commandtableentry(def.TEXT, "Set Isolation Valve Open")
-                elseif (apuBleed == def.ON and enginesRunningBoth and (bleed1 == def.ON or bleed2 == def.ON)) then
-                    P.commandtableentry(def.TEXT, "Set A P U Bleedair Off")
-                elseif (isolValve ~= nil and isolValve ~= def.ISOLVALVEAUTO and enginesRunningBoth and (bleed1 == def.ON or bleed2 == def.ON)) then
-                    P.commandtableentry(def.TEXT, "Set Isolation Valve Auto")
-                elseif normalBleedConfig and engineGenPowerReady and apuSupplyingPower then
-                    P.commandtableentry(def.TEXT, "Set A P U Generator Off")
-                elseif normalBleedConfig and engineGenPowerReady and apuStatus ~= nil and apuStatus > def.APUOFF and not apuSupplyingPower then
-                    P.commandtableentry(def.TEXT, "Set A P U Off")
-                end
+        if P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON then
+            local action, text = P.getGroundStartupAdvice()
+            if action then
+                P.queueOngoingAdvice("ground_start", text, { action = action }, "advice:ground_start:" .. action, "advice")
             end
         end
 
@@ -10235,6 +12805,7 @@ local function viewCommandAllowedNow()
 end
 
 function P.commandtableloop()
+    P.refreshConditionalSpeech()
 
     local next_recommended_wait_step = def.STANDARDWAIT
 
@@ -10273,12 +12844,15 @@ function P.commandtableloop()
                     entry_index = last_taxi_index
                     for i = last_taxi_index - 1, 1, -1 do
                         if P.commandtable[i][1] == def.TAXI then
-                            table.remove(P.commandtable, i)
+                            if P.commandtable[i].conditional then
+                                P.conditionalSpeech:cancel(P.commandtable[i][3])
+                            else table.remove(P.commandtable, i) end
                             entry_index = entry_index - 1
                         end
                     end
                 end
             end
+            local conditional = P.commandtable[entry_index].conditional
             local entry_type = P.commandtable[entry_index][1]
             local entry_text = P.commandtable[entry_index][2]
             local entry_key = P.commandtable[entry_index][3] or P.defaultSpeakStringKey(entry_type, entry_text)
@@ -10297,7 +12871,12 @@ function P.commandtableloop()
                     else
                         helpers.logInfoTS("SpeakString TEXT: " .. tostring(entry_text))
                     end
-                    helpers.speak(entry_text, P.getSpeakStringPriority(entry_type, entry_text), entry_key, entry_policy)
+                    if conditional then
+                        -- dispatch removes the local entry before committing to the external mailbox.
+                        P.conditionalSpeech:dispatch(conditional, entry_text, P.getSpeakStringPriority(entry_type, entry_text))
+                    else
+                        helpers.speak(entry_text, P.getSpeakStringPriority(entry_type, entry_text), entry_key, entry_policy)
+                    end
                     P.lastCommandWasSpeech = true
                     local ziboSinkActive = helpers.isSpeakStringSinkActive and helpers.isSpeakStringSinkActive()
                     if not ziboSinkActive then
@@ -10310,7 +12889,8 @@ function P.commandtableloop()
                     processedentry = true
                 end
             end
-            table.remove(P.commandtable, entry_index)
+            if not conditional then table.remove(P.commandtable, entry_index) end
+            if conditional and not voice_enabled then P.conditionalSpeech:cancel(entry_key) end
         end
 
         ::continue_commandtableloop::
@@ -10370,11 +12950,14 @@ function P.runProcedureLoop(loopIndex)
         elseif procData.transitionConditions then
             for _, transCond in ipairs(procData.transitionConditions) do
                 if transCond.condition() then
-                    helpers.logInfoTS("Skipping '" .. procData.name .. "' due to met transition condition.")
-                    P.clearYalQueuedSpeech()
+                    local transitionAction = transCond.silent and "Superseding" or "Skipping"
+                    helpers.logInfoTS(transitionAction .. " '" .. procData.name .. "' due to met transition condition.")
+                    P.clearProcedureQueuedSpeech(loop, "procedure")
 
-                    local transition_message = procData.name .. " Procedure skipped."
-                    P.commandtableentry(def.TEXT, transition_message, P.procedureSpeechKey(activeProcKey, "status", "transition"), 2)
+                    if not transCond.silent then
+                        local transition_message = procData.name .. " Procedure skipped."
+                        P.commandtableentry(def.TEXT, transition_message, P.procedureSpeechKey(activeProcKey, "status", "transition"), 2, nil, true)
+                    end
                     P.stopChildProceduresForParent(loopIndex, activeProcKey, true)
 
                     -- 1. Prozedur als erledigt markieren
@@ -10422,7 +13005,7 @@ function P.runProcedureLoop(loopIndex)
                             sasl.logDebug("Prereq #" .. i .. " FAILED.")
                              -- *** FIX msg START ***
                             if prereq.failMsg and type(prereq.failMsg) == "string" and prereq.failMsg ~= "" then
-                                P.commandtableentry(def.TEXT, prereq.failMsg, P.procedureSpeechKey(activeProcKey, "prereq" .. tostring(i), "fail"), 2)
+                                P.commandtableentry(def.TEXT, prereq.failMsg, P.procedureSpeechKey(activeProcKey, "prereq" .. tostring(i), "fail"), 2, nil, true)
                             end
                              -- *** FIX msg END ***
                             loop.procedurenotpossible = true
@@ -10455,14 +13038,12 @@ function P.runProcedureLoop(loopIndex)
                     msg_abort = "Procedure Aborted"
                 end
                 sasl.logDebug("Engine A - Handling Abort/NotPossible. Message: " .. msg_abort)
-                if loop.procedureabort then
-                    P.clearYalQueuedSpeech()
-                end
+                P.clearProcedureQueuedSpeech(loop, "procedure")
                 if loop.procedureabort then
                       -- *** FIX msg START ***
                     local abort_text = procData.name .. " " .. msg_abort
                     if type(abort_text) == "string" and abort_text ~= "" then
-                        P.commandtableentry(def.TEXT, abort_text, P.procedureSpeechKey(activeProcKey, "status", "abort"), 2)
+                        P.commandtableentry(def.TEXT, abort_text, P.procedureSpeechKey(activeProcKey, "status", "abort"), 2, nil, true)
                     end
                      -- *** FIX msg END ***
                 end
@@ -10480,8 +13061,8 @@ function P.runProcedureLoop(loopIndex)
             -- A3. SKIP-HANDLING (Benutzeraktion)
             elseif loop.procedureskipstep then
                 sasl.logDebug("Engine A - Handling Skip Step.")
-                P.clearYalQueuedSpeech()
-                P.commandtableentry(def.TEXT, "Procedure Step Skipped", P.procedureSpeechKey(activeProcKey, tostring(loop.currentStepName or "step"), "skip"), 2) -- Sicher, da String-Literal
+                P.clearProcedureQueuedSpeech(loop, "step")
+                P.commandtableentry(def.TEXT, "Procedure Step Skipped", P.procedureSpeechKey(activeProcKey, tostring(loop.currentStepName or "step"), "skip"), 2, nil, true)
                 loop.procedureskipstep = false
                 local currentStepData = procData.steps[loop.currentStepName]
                 if currentStepData and currentStepData.nextStep then
@@ -10514,6 +13095,7 @@ function P.runProcedureLoop(loopIndex)
             -- A4b. Reload-Fall (ungültiger Zustand)
             elseif loop.currentStepName == nil and loop.stepindex > 0 then
                 sasl.logWarning("Engine A - Reload detected (currentStepName == nil and stepindex > 0). Resetting loop.")
+                P.clearProcedureQueuedSpeech(loop, "procedure")
                 loop.lock = def.NOPROCEDURE
                 loop.stepindex = 0
 
@@ -10649,7 +13231,7 @@ function P.runProcedureLoop(loopIndex)
                             loop.currentStepName = step.nextStep
                             loop.lastStepName = nil -- Damit skipIf/view im nächsten Schritt wieder funktionieren
 
-                        elseif useViewChanges and step.view and P.setview(step.view(loop, procData), (step.normalize == true)) then -- 5d. view (Modifiziert für Normalisierung)
+                        elseif useViewChanges and step.view and P.setProcedureStepView(loop, stepName, step, procData) then
                             sasl.logDebug("View changed. Repeating step '" .. stepName .. "' in next cycle.")
                             loop.lastStepName = nil -- Erzwingt, dass steprepeat = false ist
 
@@ -10733,7 +13315,7 @@ function P.runProcedureLoop(loopIndex)
                                                 if type(advice_msg_raw) == "string" and advice_msg_raw ~= "" then
                                                     local queueAdvice, adviceReason = P.shouldQueueVoiceAdvice(loop, stepName, advice_msg_raw)
                                                     if queueAdvice then
-                                                        P.commandtableentry(def.TEXT, advice_msg_raw, P.procedureSpeechKey(activeProcKey, stepName, "step"), 2)
+                                                        P.queueProcedureAdvice(loop, activeProcKey, stepName, step, advice_msg_raw)
                                                         loop.adviceQueuedForStep = stepName
                                                         sasl.logDebug("Advice message: " .. advice_msg_raw)
                                                     elseif adviceReason == "max-reached" then
@@ -10786,7 +13368,7 @@ function P.runProcedureLoop(loopIndex)
                                                 if type(advice_msg_raw) == "string" and advice_msg_raw ~= "" then
                                                     local queueAdvice, adviceReason = P.shouldQueueVoiceAdvice(loop, stepName, advice_msg_raw)
                                                     if queueAdvice then
-                                                        P.commandtableentry(def.TEXT, advice_msg_raw, P.procedureSpeechKey(activeProcKey, stepName, "step"), 2)
+                                                        P.queueProcedureAdvice(loop, activeProcKey, stepName, step, advice_msg_raw)
                                                         loop.adviceQueuedForStep = stepName
                                                         sasl.logDebug("Advice message: " .. advice_msg_raw)
                                                     elseif adviceReason == "max-reached" then
@@ -10865,6 +13447,7 @@ function P.runProcedureLoop(loopIndex)
         -- Fallback: Ungültige Prozedurdefinition
         elseif procData then
              sasl.logDebug("Procedure " .. tostring(loop.lock) .. " has no valid 'steps' table! Aborting.")
+             P.clearProcedureQueuedSpeech(loop, "procedure")
              loop.procedureabort = true
              loop.lock = def.NOPROCEDURE
         end -- Ende if/elseif Engine A / Fallback
@@ -10874,16 +13457,16 @@ function P.runProcedureLoop(loopIndex)
     -- ==========================================================
     elseif loop.procedureabort and not transition_occurred then
         helpers.logInfoTS("Procedure aborted (likely manual or state change before engine). Resetting loop lock.") -- Bleibt Info fürs Log
-        P.clearYalQueuedSpeech()
+        P.clearProcedureQueuedSpeech(loop, "procedure")
 
         -- *** NEU: Meldung für den Benutzer hinzufügen ***
         local abort_label = loop.procedureskipped and "Procedure Skipped" or "Procedure Aborted"
         if procData and procData.name then -- Sicherstellen, dass wir einen Namen haben
              local abort_message = procData.name .. " " .. abort_label
-             P.commandtableentry(def.TEXT, abort_message, P.procedureSpeechKey(activeProcKey, "status", "abort"), 2)
+             P.commandtableentry(def.TEXT, abort_message, P.procedureSpeechKey(activeProcKey, "status", "abort"), 2, nil, true)
         else
              -- Fallback, falls procData aus irgendeinem Grund nil ist
-             P.commandtableentry(def.TEXT, abort_label, P.procedureSpeechKey(activeProcKey, "status", "abort"), 2)
+             P.commandtableentry(def.TEXT, abort_label, P.procedureSpeechKey(activeProcKey, "status", "abort"), 2, nil, true)
         end
         -- *** ENDE NEU ***
 
@@ -10903,6 +13486,8 @@ function P.runProcedureLoop(loopIndex)
     -- Der Fall transition_occurred wird implizit behandelt, da loop.lock bereits NOPROCEDURE ist
     end -- Ende if not loop.procedureabort and not transition_occurred / elseif loop.procedureabort
 
+    if loop.viewAppliedStep ~= loop.currentStepName then loop.viewAppliedStep = nil end
+    P.refreshConditionalSpeech()
     -- ## 3. POST-PROCESSING (History + Speichern) ##
     local function pushDebugHistory(loopTbl, fromStep, toStep, reason)
         loopTbl.debugHistory = loopTbl.debugHistory or {}
@@ -10945,6 +13530,9 @@ function P.getSpeakStringPriority(entry_type, entry_text)
     end
 
     local text = tostring(entry_text or "")
+    if text == "Go Around activated" then
+        return 50
+    end
     if string.sub(text, 1, 7) == "Warning" or string.sub(text, 1, 7) == "Caution" then
         return 50
     end
@@ -10959,6 +13547,8 @@ function P.do_yal()
         P.readconfig()
         helpers.logInfoTS("Loading new settings")
     end
+
+    P.syncDebugLogLevel()
 
     if P.needstempinit then
         P.initializeSharedVariables()
@@ -10982,6 +13572,9 @@ function P.do_yal()
     end
 
     P.updateSharedVariables()
+    P.ensureApuStartCommandHook()
+    P.updateApuStartState()
+    P.updateDepartureMcpSpeedOwnership()
 
     local next_recommended_wait_step = def.STANDARDWAIT
 
@@ -10995,10 +13588,14 @@ function P.do_yal()
     sasl.logDebug("----------------------------------------------")
     sasl.logDebug("ONGOINGTASKSTEPINDEX: " .. P.ongoingtaskstepindex)
 
+    P.updateAntiIce()
+
     if ((P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON) or (P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON)) then
         P.updateAutoUnicomHoldEvents()
         P.autofunctions()
         P.ongoingtasks()
+    else
+        P.resetCruiseAltitudeGuard()
     end
 
     if (P.configvalues[def.CONFIGVOICEREADBACK] == def.ON) then
@@ -11276,5 +13873,7 @@ function P.enableMenus(enableflag)
 end
 
 -- P.YalinitGlobal()
+
+require("conditional_speech").attach(P, def, helpers, settings)
 
 return yal

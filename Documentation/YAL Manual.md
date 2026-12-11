@@ -1,5 +1,5 @@
 # Yet Another Linda (YAL) for Zibo Mod - User Manual
-Version 4.6
+Version 4.8b4
 (C) WAHLTHO 2023-2026
 VIRTUAL COPILOT PLUGIN FOR ZIBO MOD 738
 
@@ -8,9 +8,19 @@ VIRTUAL COPILOT PLUGIN FOR ZIBO MOD 738
 1. Copy the main YAL folder into your X-Plane 11/12 `Resources/plugins` folder.
 2. Launch X-Plane and configure YAL via the settings window at `Plugins -> Yet Another Linda -> Settings`.
 
+Install native SASL plugin updates with X-Plane closed, then restart X-Plane.
+The internal YAL updater does not install native plugin changes.
+
+**Support**
+- Open `Plugins -> Yet Another Linda -> Support` to copy the official X-Plane.org support-page link or the YAL Discord invite to the clipboard.
+- X-Plane.org: https://forums.x-plane.org/files/file/91049-yet-another-linda-yal-for-zibo-mod-level-up/
+- Discord: https://discord.gg/FGAyes97M
+- For technical issues, include X-Plane `Log.txt` and YAL `SASLLog.txt`.
+
 **Requirements**
 - X-Plane 11 or 12 (Windows, Mac/Intel/Arm, Linux)
 - Primary support target: B737-800 by Zibo
+- Linux: the bundled SASL runtime requires the system `libX11.so.6` library.
 - Optional: X-Camera plugin (will be detected automatically)
 
 **Optional Integrations**
@@ -31,7 +41,7 @@ These commands can be assigned to keyboard keys or joystick buttons in the X-Pla
 
 ### Core Functions
 - Reset: Resynchronizes YAL's internal state with the current aircraft state.
-- Reset for New Flight: Completely resets procedure progress for the next leg.
+- Reset for New Flight: Resets procedure progress, PREFLIGHT state and departure taxi/pushback routing for the next leg.
 - Cycle Through Procedures: Manually triggers the next logical uncompleted procedure.
 - Step Once (Advice Only): In Voice Advice Only mode, executes the current step exactly once, then returns to advice-only behavior.
 - Skip Procedure Step: Skips the current active step in a running procedure.
@@ -83,7 +93,9 @@ These checklists can be started at any time via the `Plugins -> Yet Another Lind
 - Engine Shutdown: Flexible procedure for turnaround or final shutdown.
 - Shutdown: Returns the aircraft to a cold-and-dark state.
 - Tests: Executes a sequence of system tests.
-- Set ILS/GLS Freq/Course: Can be run manually and is also called automatically during approach setup.
+- Set ILS/GLS Freq/Course: Can be run manually and is also called automatically during approach setup. When NAV2 is tuned to a supporting VOR, VOR/DME or standalone DME, YAL checks the Copilot MMR's VOR reception mode when installed, then VOR2 on both Captain and FO EFIS panels. Automatic Functions selects the mode and switches; Voice Advice Only requests them without changing any settings. A standalone DME remains identified as DME and does not provide a VOR bearing. TACAN support, primary ILS tuning with its own DME and informational navaid announcements do not force these selectors. The other bearing selectors and ND mode remain unchanged.
+- RNAV/IAN preparation: For a suitable RNAV approach with IAN installed, Set ILS/GLS checks only the NAV/MMR receiver used for approach guidance before Captain Course. VHF source BOTH ON 1/BOTH ON 2 selects NAV1/NAV2; in NORMAL, the active CMD or unique FD master determines the side. With neither CMD nor FD master active, YAL retains its Captain-side policy. Unavailable or ambiguous routing does not cause either receiver to be retuned. The other receiver and its supporting-VOR tuning remain unchanged by this IAN check. Existing non-ILS VOR frequencies are retained; otherwise YAL uses 108.00 as a non-ILS parking frequency and selects VOR mode when MMR is installed. Previous active tuning is preserved in standby. Automatic Functions performs the changes; Voice Advice Only requests them. A routing change withdraws stale advice and rechecks the now-relevant receiver before continuing. A selected FMC ILS-disable state already satisfies this source check and is not changed by YAL. ILS, GLS, LPV/LP and API-classified RNP AR approaches are not reconfigured as IAN. Without the optional Approach-Ref API, existing FAC/GP evidence is required. APP selection and capture monitoring remain the pilot's responsibility.
+- FMC-generated finals: With the custom port's optional Approach-Ref API v4, Set ILS/GLS also prepares a proven runway-extension final. This is identified as an FMC-generated final, not as a published RNAV procedure. Its valid IAN plan capability permits preparation of the relevant NAV/MMR receiver even before deviation diamonds are offered. Captain Course waits for the API's separately valid current magnetic MCP target, including 000; YAL never substitutes the plan's TRUE axis or runway heading. MOD/EXEC, selection, final-identity or source changes withdraw stale instructions and re-resolve through the same procedure. FAC/GP display masks do not imply arming or capture. Automatic Functions and Voice Advice Only retain their normal roles. Published approaches, older APIs and Upstream Zibo keep their existing paths.
 - Set Landing Flaps/VREF: Sets or verifies landing flap, VREF and autobrake targets.
 - Set Takeoff Flaps: Sets or verifies takeoff flap setting.
 
@@ -94,7 +106,7 @@ Actions: Probe/window heat, starter mode, flight directors, and other standard t
 
 #### Before Takeoff Procedure
 Trigger: Aircraft is on the departure runway, aligned, and stopped.
-Actions: Position lights to STROBE, landing lights ON, taxi lights OFF, autobrake to RTO, final takeoff-trim check, MCP speed/heading checks, LNAV/VNAV/A/T checks, and wind report.
+Actions: Position lights to STROBE, landing lights ON, taxi lights OFF, autobrake to RTO, final takeoff-trim check, MCP speed/heading checks, LNAV/VNAV/A/T checks, and wind report. MCP speed normally uses V2; a deliberate pilot selection above V2 is retained for the departure, while a value below V2 is still corrected.
 
 #### After Takeoff Procedure
 Trigger: Automatically after liftoff.
@@ -103,6 +115,9 @@ Actions: Retracts gear above 200 ft RA and disarms autobrake.
 #### During Climb Procedure
 Trigger: During climb.
 Actions: Standard climb housekeeping, baro to standard above transition altitude, flap handling according to FMC speeds.
+
+#### Cruise Altitude Reminder
+With Automatic Functions or Voice Advice Only enabled, YAL advises checking MCP altitude after a stable level-off below the FMC cruise altitude. Above the configured lower-airspace altitude, the MCP target must be at least 100 feet below FMC cruise, the aircraft within 200 feet of the MCP target, and vertical speed within 100 feet per minute for 15 seconds. FMC, MCP and actual altitude are compared at 100-foot resolution; actual altitude must still be below cruise, but does not need to retain the full target discrepancy through small holding fluctuations. Nonstandard flight levels used with metric clearances are retained, not rounded to whole thousands of feet. It repeats no more often than every five minutes and never changes MCP altitude. Climb resumption, descent, a corrected target or disabled background functions clear the warning and queued speech. A deliberate ATC intermediate level can also produce this check reminder; YAL does not know the clearance.
 
 #### Above 10,000 Feet Procedure
 Trigger: Climbing through the configured lower-airspace altitude.
@@ -117,12 +132,13 @@ Trigger: Descending through the configured lower-airspace altitude.
 Actions: Landing lights, seatbelt sign, autobrake, and approach setup including `SET ILS` / `SET VREF` / wind-correction logic as configured.
 
 #### Below 2,500 Feet / 1,000 Feet Procedures
-Trigger: Final approach gates using a mix of radio altitude and airfield-relative logic.
+Trigger: Height above the destination airfield, using indicated altitude and known airfield elevation. Only when airfield elevation is unavailable, radio altitude with runway proximity/alignment checks is used as a fallback. Radio-altitude callouts and minima are unchanged.
 Actions: Landing gear, starter CONT, final landing configuration, lights and speedbrake checks.
 
 #### After Landing Procedure
-Trigger: After runway vacate.
+Trigger: On the ground below 45 knots, after runway vacate, when stopped, or when position lights are set to Steady. Selecting Steady during a faster landing rollout does not start the procedure.
 Actions: Taxi configuration, arrival taxi guidance/routing preparation, and post-landing cleanup.
+After an Abort, the procedure can start again automatically when its trigger is met or be restarted manually in Taxi to Gate. Skip and normal completion prevent further automatic starts.
 
 #### At Parking Position Procedure
 Trigger: Parking brake set near the gate/parking position.
@@ -130,6 +146,9 @@ Actions: Turns off taxi lights and seatbelt signs and prepares for engine shutdo
 
 #### EEC/FADEC Check (Cockpit Init + Engine Start)
 If EEC/FADEC is OFF while engines are running, YAL prompts a check (voice-only unless Auto Functions are enabled). In Auto mode YAL sets both EECs ON. If EECs are already ON, the step is skipped.
+
+### Cabin Landing Altitude
+Before approach, YAL sets or advises the cabin landing altitude only when a valid airport elevation or usable FMS fallback is available. Missing airport-height metadata is not interpreted as sea level. Confirmed zero and negative airport elevations remain valid; the existing 50-foot rounding and minimum cabin setting of zero are unchanged. If the height is unknown, YAL leaves the setting unchanged and gives no altitude instruction.
 
 ## 4. Settings
 The settings window allows detailed customization of all automatic features.
@@ -140,6 +159,7 @@ The settings window allows detailed customization of all automatic features.
 - Automatic Functions: Master switch for automatic procedures and background tasks.
 - FMC Automation: Allows YAL to automate FMC page changes and FMC data entries when a procedure supports it.
 - Voice Advice Only: YAL gives spoken guidance but does not perform cockpit actions automatically.
+- Departure NAV Setup: Optional and disabled by default. During Cockpit Init, YAL may set or advise a single unambiguous captain-side VOR/course assignment for a conventional SID. After confirming the NAV1 tuning, it also sets or requests Captain EFIS VOR1; the other bearing selectors and ND mode remain unchanged. If the departure setup is not yet available, YAL checks it again during Before Taxi. RNAV/FMS/vector departures and ambiguous data remain unchanged and silent. A later departure runway or SID change can be evaluated again before Before Takeoff starts; an ordinary FMC Legs refresh does not restart the setup. Skipping Before Taxi or its NAV child suppresses another automatic run for the same departure selection.
 - Voice Advice Repeat Skip (cycles): Only repeats the same advice every Nth cycle.
 - Voice Advice Max Repeats (0/99=off): Limits identical repeated advice for one step. When the limit is reached, the step is skipped automatically.
 - Voice Advice Trim Popup: Enables the trim popup during the takeoff trim advice step.
@@ -157,7 +177,9 @@ The settings window allows detailed customization of all automatic features.
 - Auto Flight Save EFB Position(s) (ignored if save is off): Save slot/EFB target used by periodic YAL flight saves.
 - Disable XP Wake Effects: Suppresses X-Plane wake effects from other aircraft.
 - XP Runway Friction Clamp: Enables runway-friction clamp logic.
-- Automatic Anti Icing: Enables wing/engine anti-ice automatically when icing is detected.
+- Automatic Anti Icing: Manages engine and wing anti-ice separately. Ground engine protection uses actual OAT/SAT and moisture once both engines are running; cold dry weather alone does not require anti-ice. Rain, snow and hail have independent ground hysteresis: ON from 0.01, clear at 0.003 or below, followed by the existing ground clear timers. Liftoff preserves the engine demand; shutdown, disable and new-flight reset discard it. Ground engine protection never starts wing anti-ice and does not invent a future climb trajectory. Shutdown procedures defer to the active ground protection owner rather than ordering a conflicting OFF from a dry METAR.
+  Airborne engine protection uses stable TAT/visible-moisture conditions and either-side ice evidence, with the existing climb/cruise SAT exception below -40 C. A local vertical cloud/temperature projection can anticipate a sustained layer up to two minutes ahead in descent. Once protection is required, qualifying layers within the five-minute horizon keep the episode active. Their accepted end times survive empty, revised or unavailable profiles and level-offs; a failed/cached forecast cannot extend them. Normal airborne Engine OFF additionally requires 180 seconds of confirmed dryness after the moisture-clear filter (30 seconds for actual moisture). Wing ON still requires confirmed structural ice on either side, not forecast alone. Wing OFF requires 120 continuous clear seconds and expiration of any retained corridor. Existing wing inhibits below 400 feet AGL, above 10 C TAT and from FL350, and engine temperature limits, override the retained demand. Missing temperature cannot confirm a clear interval. A reload adopts already-selected protection and assesses it through these same release rules, rather than treating an ice-free protected aircraft as immediate proof for OFF.
+  Voice Advice Only shares the Auto demand without moving switches. Routine Engine/Wing clear-OFF advice is issued once per episode; ON and temperature-limit reminders retain their existing repetition. The existing wet-climb temperature-OFF advice deferral remains bounded at 30 seconds; outside the landing quiet phase it does not delay automatic switching. From 1,000 feet radio altitude on final through touchdown and rollout, both anti-ice speech and routine automatic switch commands are deferred until the After Landing procedure is successfully started, automatically or manually. Low ground speed or stopping alone does not release this gate. Once After Landing starts, YAL handles only the current demand, including an airborne Wing OFF deferred during landing; it does not replay old advice. Actual go-around releases the landing quiet gate. The weather/ice assessment continues throughout. The projection is local and vertical, not a prediction of future horizontal weather, and does not require the custom Zibo port.
 - Automatic Wipers: Controls wiper speed based on rain intensity.
 - Automatic Baro Settings: Sets local QNH or standard baro where appropriate.
 - Automatic Center Tank Handling: Manages center tank pumps automatically.
@@ -168,7 +190,6 @@ The settings window allows detailed customization of all automatic features.
 ### Customising
 - Set Speed Restriction 250: Applies the standard restriction below 10,000 ft.
 - Set Approach Flaps, Vref, Autobrake: Enables automatic landing flap/VREF/autobrake handling.
-- Custom Calculation for Flaps, Vref, Autobrake: Uses YAL's custom approach calculation logic instead of the basic preset path.
 - Lower Airspace Altitude (feet): Threshold used for above/below 10,000 procedures.
 - Maximum Bank Angle (1-4): Desired bank angle selector setting.
 - Packs Restore Altitude (ft AGL): Altitude gate for restoring packs after takeoff.
@@ -269,6 +290,10 @@ When taxiing to the gate, YAL can provide an initial `Taxi to Gate ...` call, la
 YAL supports ILS, LOC, LDA, IGS, GLS, LPV and RNAV approach setup.
 
 In Auto mode, YAL can set the relevant frequencies, channels and courses automatically. In Voice Advice Only mode, YAL announces the targets for manual entry. A one-time FMC page reminder may still be given where useful, but the procedure no longer depends on the FMC page staying open.
+
+The optional custom-port SCAT-I simulation is supported only when its Approach Ref API reports the selected procedure as available. This requires both the SCAT-I tablet option and valid approach data. Preparation follows the LPV-style receiver/course policy: YAL sets/checks the Captain channel and course, and uses the FO receiver only for a suitable supporting navaid when available. It does not require the FO course to match and does not treat SCAT-I as an autoland procedure. YAL preserves the five-digit channel, including its leading zero (for example, `08870`), and Auto mode enters it through the Captain MMR keypad and ACT/STBY. The course comes from the dedicated SCAT-I snapshot. The technical SCAT-I receiver mode remains GLS, but readbacks identify SCAT-I and do not announce Autoland Armed for SCAT-I. Auto-Unicom reports established SCAT-I only after actual lateral GLS-family capture on the routed receiver, not from static availability. Upstream Zibo and older APIs retain their existing behavior.
+
+Approach Ref identifiers retain their meaningful punctuation, including `SCAT-I`, `J22-Z` and `LOC_GS`. If a recognized SCAT-I selection has invalid or mismatched API data, YAL reports it unavailable instead of substituting a different LPV or GLS approach on the same runway.
 
 Not every approach has a tunable frequency or channel. For RNAV approaches, YAL may explicitly report that no tunable approach frequency/channel exists and then announce the final approach course instead.
 

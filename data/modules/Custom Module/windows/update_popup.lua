@@ -241,6 +241,8 @@ function M.newComponent(ctx)
     comp._onInstall = ctx and ctx.onInstall or nil
     comp._onConfirm = ctx and ctx.onConfirm or nil
     comp._onCancel = ctx and ctx.onCancel or nil
+    comp._onAction = ctx and ctx.onAction or nil
+    comp._onMaintenanceAction = ctx and ctx.onMaintenanceAction or nil
 
     function comp:setWindow(win)
         self._window = win
@@ -283,6 +285,7 @@ function M.newComponent(ctx)
         local channelInfo = self._payload.channel
         local hasStructuredPayload = yalInfo or ziboInfo or channelInfo
         local mode = tostring(self._payload.mode or "")
+        self._buttons = {}
 
         drawRectangle(0, 0, w, h, {0, 0, 0, 0.78})
         drawFrame(0.5, 0.5, w - 1, h - 1, {0.72, 0.72, 0.72, 0.9})
@@ -318,6 +321,61 @@ function M.newComponent(ctx)
                 local btnX = math.floor((w - okW) * 0.5)
                 self._buttons.ok = { x = btnX, y = btnY, w = okW, h = btnH }
                 drawButton(font, self._buttons.ok, tostring(self._payload.okLabel or "OK"), true)
+            end
+            return
+        end
+
+        if mode == "vnav" then
+            local lines = self._payload.lines or {}
+            local y = h - 50
+            for _, line in ipairs(lines) do
+                local wrapped = wrap_line(line, 78)
+                for _, part in ipairs(wrapped) do
+                    drawText(font, padding, y, part, 12, TEXT_ALIGN_LEFT, {0.92, 0.92, 0.96, 1})
+                    y = y - 17
+                end
+                y = y - 2
+                if y < 52 then break end
+            end
+
+            local btnH = 20
+            local gap = 8
+            local buttonSpecs = {
+                { id = "later", label = tostring(self._payload.laterLabel or "Later"), width = 82, primary = false },
+            }
+            if self._payload.showIgnore then
+                buttonSpecs[#buttonSpecs + 1] = {
+                    id = "ignore",
+                    label = tostring(self._payload.ignoreLabel or "Ignore this version"),
+                    width = 142,
+                    primary = false,
+                }
+            end
+            for _, action in ipairs(self._payload.actions or {}) do
+                local label = tostring(action.label or action.id or "Action")
+                buttonSpecs[#buttonSpecs + 1] = {
+                    id = "action",
+                    actionId = tostring(action.id or ""),
+                    label = label,
+                    width = math.max(82, math.min(132, #label * 7 + 22)),
+                    primary = action.primary == true,
+                }
+            end
+            local totalW = 0
+            for _, spec in ipairs(buttonSpecs) do totalW = totalW + spec.width end
+            totalW = totalW + math.max(0, #buttonSpecs - 1) * gap
+            local x = math.floor((w - totalW) * 0.5)
+            local btnY = 12
+            self._buttons = { actions = {} }
+            for _, spec in ipairs(buttonSpecs) do
+                local rect = { x = x, y = btnY, w = spec.width, h = btnH }
+                drawButton(font, rect, spec.label, spec.primary)
+                if spec.id == "action" then
+                    self._buttons.actions[#self._buttons.actions + 1] = { rect = rect, id = spec.actionId }
+                else
+                    self._buttons[spec.id] = rect
+                end
+                x = x + spec.width + gap
             end
             return
         end
@@ -375,6 +433,35 @@ function M.newComponent(ctx)
                 statusColor(ziboInfo and ziboInfo.available, ziboInfo and ziboInfo.skipped, ziboInfo and ziboInfo.ignored),
                 ziboRows
             )
+
+            if mode == "maintenance" then
+                drawText(
+                    font,
+                    padding,
+                    68,
+                    tostring(self._payload.vnavSummary or "VNAV Descent Tables: status unavailable"),
+                    11,
+                    TEXT_ALIGN_LEFT,
+                    {0.78, 0.80, 0.86, 1}
+                )
+                local actionY = 40
+                local actionGap = 8
+                local actionSpecs = {
+                    { id = "vnav", label = "VNAV Descent Tables...", width = 165 },
+                    { id = "adjust_qv", label = "Adjust QVs + X-Camera after CG shift", width = 270 },
+                    { id = "apply_qv0", label = "Apply QV0 to Default View", width = 180 },
+                }
+                local actionTotal = actionGap * (#actionSpecs - 1)
+                for _, spec in ipairs(actionSpecs) do actionTotal = actionTotal + spec.width end
+                local actionX = math.floor((w - actionTotal) * 0.5)
+                self._buttons.maintenance = {}
+                for _, spec in ipairs(actionSpecs) do
+                    local rect = { x = actionX, y = actionY, w = spec.width, h = 20 }
+                    drawButton(font, rect, spec.label, false)
+                    self._buttons.maintenance[#self._buttons.maintenance + 1] = { rect = rect, id = spec.id }
+                    actionX = actionX + spec.width + actionGap
+                end
+            end
         else
             local y = h - headerH - 12
             for _, row in ipairs(legacyRows(self._payload)) do
@@ -399,7 +486,7 @@ function M.newComponent(ctx)
         local ignoreW = 126
         local installW = 160
         local showIgnore = hasActionableUpdate(self._payload)
-        local showInstall = yalInfo and yalInfo.available
+        local showInstall = yalInfo and (yalInfo.available or (mode == "maintenance" and yalInfo.detectedAvailable))
         local totalW = laterW
         if showIgnore then
             totalW = totalW + gap + ignoreW
@@ -409,7 +496,6 @@ function M.newComponent(ctx)
         end
         local btnX = math.floor((w - totalW) * 0.5)
         local btnY = 12
-        self._buttons = {}
         self._buttons.later = { x = btnX, y = btnY, w = laterW, h = btnH }
         local nextX = btnX + laterW + gap
         if showIgnore then
@@ -443,6 +529,18 @@ function M.newComponent(ctx)
             end
             return true
         end
+        for _, action in ipairs((self._buttons and self._buttons.maintenance) or {}) do
+            local rect = action.rect
+            if rect and x >= rect.x and x <= (rect.x + rect.w) and y >= rect.y and y <= (rect.y + rect.h) then
+                if self._onMaintenanceAction then
+                    local ok, err = pcall(self._onMaintenanceAction, self._payload, action.id)
+                    if not ok then
+                        sasl.logWarning("Maintenance action callback failed: " .. tostring(err))
+                    end
+                end
+                return true
+            end
+        end
         local btn = self._buttons and self._buttons.later or nil
         if btn and x >= btn.x and x <= (btn.x + btn.w) and y >= btn.y and y <= (btn.y + btn.h) then
             if runCallback(self._onAcknowledge) then
@@ -464,6 +562,19 @@ function M.newComponent(ctx)
             end
             return true
         end
+        for _, action in ipairs((self._buttons and self._buttons.actions) or {}) do
+            btn = action.rect
+            if btn and x >= btn.x and x <= (btn.x + btn.w) and y >= btn.y and y <= (btn.y + btn.h) then
+                local ok, result = true, nil
+                if self._onAction then ok, result = pcall(self._onAction, self._payload, action.id) end
+                if not ok then
+                    sasl.logWarning("Update popup action callback failed: " .. tostring(result))
+                elseif result ~= false then
+                    self:clearPayload()
+                end
+                return true
+            end
+        end
         btn = self._buttons and self._buttons.cancel or nil
         if btn and x >= btn.x and x <= (btn.x + btn.w) and y >= btn.y and y <= (btn.y + btn.h) then
             if runCallback(self._onCancel) then
@@ -484,21 +595,32 @@ function M.newComponent(ctx)
             end
             return true
         end
-        if self._window and self._window.getPosition then
-            local wx, wy, ww, hh = self._window:getPosition()
-            self._drag = { startX = x, startY = y, winX = wx, winY = wy, winW = ww, winH = hh }
-            return true
-        end
-        return false
+        local _, h = getSize()
+        if y < (h - headerH) or not self._window or not self._window.getPosition then return false end
+        local wx, wy, ww, hh = self._window:getPosition()
+        self._drag = {
+            startPointerX = wx + x,
+            startPointerY = wy + y,
+            winX = wx,
+            winY = wy,
+            winW = ww,
+            winH = hh,
+        }
+        return true
     end
 
     function comp:onMouseMove(x, y)
         if not self._drag or not self._window then
             return false
         end
-        local dx = x - self._drag.startX
-        local dy = y - self._drag.startY
-        self._window:setPosition(self._drag.winX + dx, self._drag.winY + dy, self._drag.winW, self._drag.winH)
+        local currentWinX, currentWinY = self._window:getPosition()
+        local pointerX = currentWinX + x
+        local pointerY = currentWinY + y
+        local dx = pointerX - self._drag.startPointerX
+        local dy = pointerY - self._drag.startPointerY
+        local newX = math.floor((self._drag.winX + dx) + 0.5)
+        local newY = math.floor((self._drag.winY + dy) + 0.5)
+        self._window:setPosition(newX, newY, self._drag.winW, self._drag.winH)
         return true
     end
 
