@@ -1,5 +1,5 @@
 # Yet Another Linda (YAL)
-**Version 4.8** (stable channel)
+**Version 4.9b1** (beta development; latest stable: 4.8)
 
 *(C) WAHLTHO 2023-2026*
 
