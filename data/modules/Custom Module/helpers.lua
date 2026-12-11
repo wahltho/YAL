@@ -5741,6 +5741,10 @@ function P.resolveApproachGuidanceCapabilities(context)
     local rnpAr = procedureClassValid and context.rnpAr == true
     local ianEligible = procedureClassValid and context.ianEligible == true
     local facPossible = (guidanceFamily == "rnav") and ((ianInfo ~= 0) or facCoursePlausible or facTrackPlausible)
+    if context.generatedIanCapable ~= nil then
+        -- Plan capability is independent of current display/capture offers.
+        facPossible = guidanceFamily == "rnav" and context.generatedIanCapable == true
+    end
     if procedureClassValid and not ianEligible then
         facPossible = false
     end

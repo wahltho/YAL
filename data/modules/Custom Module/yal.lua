@@ -1945,6 +1945,7 @@ function P.YalinitGlobal()
         triggeredat = 0,
         setonabort = false,
         lastStepName = "",
+        viewAppliedStep = "",
         skipConfirmForStep = nil,
         adviceQueuedForStep = nil,
         adviceRepeatKey = nil,
@@ -2328,6 +2329,25 @@ function P.bindExternalDatarefs(silentMissing)
             P.approachRef.scat_ident = GPS(base .. "scat_ident")
             P.approachRef.scat_channel = GP(base .. "scat_channel")
             P.approachRef.scat_course_mag = GP(base .. "scat_course_mag")
+        end
+        if probe_external_dataref(base .. "selection_origin")
+            and probe_external_dataref(base .. "generated_final_id")
+            and probe_external_dataref(base .. "generated_final_valid")
+            and probe_external_dataref(base .. "generated_final_course_true_deg")
+            and probe_external_dataref(base .. "generated_ian_capable")
+            and probe_external_dataref(base .. "generated_mcp_course_valid")
+            and probe_external_dataref(base .. "generated_mcp_course_mag_deg")
+            and probe_external_dataref(base .. "generated_fac_display_mask")
+            and probe_external_dataref(base .. "generated_gp_display_mask") then
+            P.approachRef.selection_origin = GPS(base .. "selection_origin")
+            P.approachRef.generated_final_id = GPS(base .. "generated_final_id")
+            P.approachRef.generated_final_valid = GP(base .. "generated_final_valid")
+            P.approachRef.generated_final_course_true_deg = GPF(base .. "generated_final_course_true_deg")
+            P.approachRef.generated_ian_capable = GP(base .. "generated_ian_capable")
+            P.approachRef.generated_mcp_course_valid = GP(base .. "generated_mcp_course_valid")
+            P.approachRef.generated_mcp_course_mag_deg = GP(base .. "generated_mcp_course_mag_deg")
+            P.approachRef.generated_fac_display_mask = GP(base .. "generated_fac_display_mask")
+            P.approachRef.generated_gp_display_mask = GP(base .. "generated_gp_display_mask")
         end
     end
 
@@ -3704,6 +3724,10 @@ function P.shouldPrepareRnavIan(loop, plan)
         or not P.iannotinstalled or get(P.iannotinstalled) ~= def.OFF then return false end
     local guidance = plan and plan.guidanceProfile
     if not guidance or guidance.approachFamily ~= "rnav" or guidance.isLateralOnly then return false end
+    if loop.generatedFinalId then
+        local generated = P.getSetIlsGeneratedSnapshot(loop)
+        return generated ~= nil and generated.generated_ian_capable == true
+    end
     local snapshot = loop.approachRefAccepted and loop.approachRefSnapshot
     if snapshot and not snapshot.course_valid then return false end
     -- Static API eligibility can precede FAC availability while an old landing source is selected.
@@ -4078,6 +4102,7 @@ function P.resetLoopState(loopTable)
     loopTable.lastActiveTime = 0                     -- Setzt auf 0
     loopTable.currentStepName = nil                       -- Explizit nil setzen
     loopTable.lastStepName = nil                           -- Explizit nil setzen
+    loopTable.viewAppliedStep = nil
     loopTable.procedurenotpossible = cleanTemplate.procedurenotpossible -- Setzt auf false
     loopTable.triggeredmanually = cleanTemplate.triggeredmanually -- Setzt auf false (Standard)
     loopTable.triggeredat = 0
@@ -4848,6 +4873,14 @@ function P.setview(view, normalizeFirst)
     end
 
     return commandIssued
+end
+
+function P.setProcedureStepView(loop, stepName, step, procData)
+    if loop.viewAppliedStep == stepName then return false end
+    local changed = P.setview(step.view(loop, procData), step.normalize == true)
+    -- Other loops may select another view before this step runs again.
+    loop.viewAppliedStep = stepName
+    return changed
 end
 
 local function map_runway_friction(value)
@@ -9569,7 +9602,8 @@ function P.baselineAutoUnicomRuntimeEvents()
         if P.flightstate >= def.FLIGHTSTATEAPPROACH then
             state.sent["arrival.descent_entry"] = true
             for _, level in ipairs(AUTO_UNICOM_DESCENT_LEVELS_FT) do
-                if altitude <= level or autoUnicomCore.shouldSuppressProgressLevel(level, altitude) then
+                -- Reload height is not a descent-start level; leave future crossings open.
+                if altitude <= level then
                     state.sent["arrival.descent_level_" .. tostring(level)] = true
                 end
             end
@@ -13197,7 +13231,7 @@ function P.runProcedureLoop(loopIndex)
                             loop.currentStepName = step.nextStep
                             loop.lastStepName = nil -- Damit skipIf/view im nächsten Schritt wieder funktionieren
 
-                        elseif useViewChanges and step.view and P.setview(step.view(loop, procData), (step.normalize == true)) then -- 5d. view (Modifiziert für Normalisierung)
+                        elseif useViewChanges and step.view and P.setProcedureStepView(loop, stepName, step, procData) then
                             sasl.logDebug("View changed. Repeating step '" .. stepName .. "' in next cycle.")
                             loop.lastStepName = nil -- Erzwingt, dass steprepeat = false ist
 
@@ -13452,6 +13486,7 @@ function P.runProcedureLoop(loopIndex)
     -- Der Fall transition_occurred wird implizit behandelt, da loop.lock bereits NOPROCEDURE ist
     end -- Ende if not loop.procedureabort and not transition_occurred / elseif loop.procedureabort
 
+    if loop.viewAppliedStep ~= loop.currentStepName then loop.viewAppliedStep = nil end
     P.refreshConditionalSpeech()
     -- ## 3. POST-PROCESSING (History + Speichern) ##
     local function pushDebugHistory(loopTbl, fromStep, toStep, reason)

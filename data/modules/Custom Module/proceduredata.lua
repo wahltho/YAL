@@ -928,7 +928,34 @@ local function resetSetIlsResolutionState(loop)
     loop.detectedApproach = nil
     loop.approachRefAccepted = nil
     loop.approachRefSnapshot = nil
+    loop.generatedFinalId, loop.generatedFinalContext = nil, nil
     loop._scatCaptainSequence, loop._scatFoSequence = nil, nil
+end
+
+function P.getSetIlsGeneratedSnapshot(loop)
+    local context = loop and loop.generatedFinalContext
+    if not context then return nil end
+    local snapshot, _, status = refdata.getApproachRefForContext({
+        icao = get(P.desicao), runway = get(P.desrwy),
+        selectedAppId = get(P.fmsselectedapp), requireCommitted = true
+    })
+    if status ~= "accepted" or not refdata.isApproachRefGeneratedFinal(snapshot)
+        or context.selection ~= P.getApproachPreparationSelectionKey()
+        or snapshot.generated_final_id ~= loop.generatedFinalId
+        or snapshot.procedure_id ~= context.procedure or snapshot.airport ~= context.airport
+        or snapshot.runway ~= context.runway then
+        loop.approachRefSnapshot, loop.approachCourseMag = nil, nil
+        return nil
+    end
+    loop.approachRefSnapshot = snapshot
+    return snapshot
+end
+
+function P.setIlsGeneratedResolutionBranch(loop)
+    if loop.generatedFinalId and not P.getSetIlsGeneratedSnapshot(loop) then
+        return 'find_navdata'
+    end
+    return false
 end
 
 local function cacheApproachCourse(loop, entry, course, selectedSource, ziboCourse, ziboSource, legacyCourse, authoritative)
@@ -989,6 +1016,13 @@ end
 local getSetIlsNavdata
 
 local function getCachedApproachCourse(loop)
+    if loop and loop.generatedFinalId then
+        local snapshot = P.getSetIlsGeneratedSnapshot(loop)
+        local course = snapshot and snapshot.generated_mcp_course_valid
+            and snapshot.generated_mcp_course_mag_deg or nil
+        cacheApproachCourse(loop, nil, course, "zibo_generated_final", course, "APPROACH_REF", nil, true)
+        return course
+    end
     if loop and loop.approachRefSnapshot and loop.approachRefSnapshot.procedure_type == "SCAT-I" then
         local navdata = getSetIlsNavdata(loop)
         local course = navdata and navdata[def.DESTCOURSE] or nil
@@ -1080,6 +1114,10 @@ getSetIlsNavdata = function(loop)
         return nil
     end
     if loop.approachRefAccepted then
+        if loop.generatedFinalId then
+            P.getSetIlsGeneratedSnapshot(loop)
+            return nil -- A generated final is not a Landing NAV/FAS record.
+        end
         if loop.approachRefSnapshot and loop.approachRefSnapshot.procedure_type == "SCAT-I" then
             local snapshot, entry, status = refdata.getApproachRefForContext({
                 icao = get(P.desicao), runway = get(P.desrwy),
@@ -1162,6 +1200,11 @@ end
 local function buildSetIlsPlan(loop)
     local navdata = getSetIlsNavdata(loop)
     local approachSnapshot = loop and loop.approachRefAccepted and loop.approachRefSnapshot or nil
+    local generatedIanCapable
+    if loop and loop.generatedFinalId then
+        generatedIanCapable = approachSnapshot ~= nil and approachSnapshot.generated_ian_capable == true
+            and P.iannotinstalled ~= nil and get(P.iannotinstalled) == def.OFF
+    end
     local selectedAppId = nil
     if P.fmsselectedapp then
         selectedAppId = get(P.fmsselectedapp)
@@ -1175,7 +1218,8 @@ local function buildSetIlsPlan(loop)
         isLateralOnly = approachSnapshot and approachSnapshot.resolved_nav_kind == "LP" or nil,
         procedureClassValid = approachSnapshot and approachSnapshot.procedure_class_valid == true or false,
         rnpAr = approachSnapshot and approachSnapshot.rnp_ar == true or false,
-        ianEligible = approachSnapshot and approachSnapshot.ian_eligible == true or false
+        ianEligible = approachSnapshot and approachSnapshot.ian_eligible == true or false,
+        generatedIanCapable = generatedIanCapable
     })
     local plan = {
         navdata = navdata,
@@ -1458,6 +1502,11 @@ end
 
 local function shouldManageSetIlsCourseSelectors(loop)
     local plan = buildSetIlsPlan(loop)
+    if loop and loop.generatedFinalId then
+        local snapshot = P.getSetIlsGeneratedSnapshot(loop)
+        return snapshot ~= nil and snapshot.generated_mcp_course_valid
+            and P.shouldPrepareRnavIan(loop, plan)
+    end
     local approachSnapshot = loop and loop.approachRefAccepted and loop.approachRefSnapshot or nil
     if approachSnapshot then
         if approachSnapshot.procedure_type == "SCAT-I" then
@@ -1498,6 +1547,9 @@ local function shouldManageSetIlsCourseSelectors(loop)
 end
 
 local function shouldContinueSetIlsCourseOnly(loop)
+    if loop and loop.generatedFinalId then
+        return P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop))
+    end
     local snapshot = loop and loop.approachRefAccepted and loop.approachRefSnapshot or nil
     return snapshot ~= nil and snapshot.selected and not snapshot.nav_valid
         and shouldManageSetIlsCourseSelectors(loop)
@@ -6591,6 +6643,9 @@ function M.fillProcedureTable()
                 },
                 ['find_navdata'] = {
                     branch = function(loop, procData)
+                        if loop.generatedFinalId then
+                            P.clearProcedureQueuedSpeech(loop, "step")
+                        end
                         loop.ianPreparationSelectionKey = P.getApproachPreparationSelectionKey()
                         local selectedAppId = nil
                         local selectedAppContextId = nil
@@ -6623,6 +6678,17 @@ function M.fillProcedureTable()
                             loop.apiNavdata = approachNavdata
                             loop.navdatatableindices = {}
                             loop.detectedApproach = buildApproachRefDetectedVariant(approachSnapshot)
+                            if refdata.isApproachRefGeneratedFinal and refdata.isApproachRefGeneratedFinal(approachSnapshot) then
+                                loop.generatedFinalId = approachSnapshot.generated_final_id
+                                loop.generatedFinalContext = {
+                                    selection = loop.ianPreparationSelectionKey,
+                                    procedure = approachSnapshot.procedure_id,
+                                    airport = approachSnapshot.airport,
+                                    runway = approachSnapshot.runway
+                                }
+                                loop.apiNavdata, loop.detectedApproach = nil, nil
+                                return 'announce_no_approach'
+                            end
                             helpers.logDebugTS(string.format(
                                 "SetIlsResolve: selectedApp=%s source=zibo_approach_ref_api seq=%s selected=%s navValid=%s procedureType=%s chosenType=%s chosenId=%s chosenRwy=%s courseValid=%s course=%s reference=%s courseOnlyNonPrecision=%s",
                                 tostring(selectedAppId),
@@ -6798,6 +6864,24 @@ function M.fillProcedureTable()
                 ['announce_no_approach'] = {
                     action = function(loop, procData) 
                         local runwayFormatted = helpers.formatRunwayDesignator(get(P.desrwy))
+                        if loop.generatedFinalId then
+                            local snapshot = P.getSetIlsGeneratedSnapshot(loop)
+                            if not snapshot then return end
+                            local finalId = loop.generatedFinalId
+                            local plan = buildSetIlsPlan(loop)
+                            local message = "F M C generated final Runway " .. runwayFormatted
+                                .. ". F M C guidance, no approach frequency or channel"
+                            if plan.guidanceMessage then message = message .. ". " .. plan.guidanceMessage end
+                            local ianCapable = snapshot.generated_ian_capable
+                            local ianInstalled = get(P.iannotinstalled)
+                            P.queueProcedureInstruction(loop, "generated_final", message, function()
+                                local current = P.getSetIlsGeneratedSnapshot(loop)
+                                return current ~= nil and current.generated_final_id == finalId
+                                    and current.generated_ian_capable == ianCapable
+                                    and get(P.iannotinstalled) == ianInstalled
+                            end, true)
+                            return
+                        end
                         local selectedAppId = nil
                         if P.fmsselectedapp then
                             selectedAppId = normalizeSelectedApproachId(get(P.fmsselectedapp))
@@ -6872,7 +6956,7 @@ function M.fillProcedureTable()
                 },
                 ['announce_heading_only'] = {
                     skipIf = function(loop, procData)
-                        return isSetIlsNormalCourseOnlyRnav(loop)
+                        return loop.generatedFinalId ~= nil or isSetIlsNormalCourseOnlyRnav(loop)
                             and shouldContinueSetIlsCourseOnly(loop)
                     end,
                     action = function(loop, procData)
@@ -6902,6 +6986,8 @@ function M.fillProcedureTable()
                 },
                 ['finish_approach_course_only'] = {
                     branch = function(loop, procData)
+                        local resolve = P.setIlsGeneratedResolutionBranch(loop)
+                        if resolve then return resolve end
                         if shouldContinueSetIlsCourseOnly(loop) then
                             return 'view_main_panel'
                         end
@@ -7172,20 +7258,27 @@ function M.fillProcedureTable()
                 },
                 ['prepare_ian_source'] = {
                     skipIf = function(loop)
+                        if loop.generatedFinalId and not P.getSetIlsGeneratedSnapshot(loop) then return false end
                         return not P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop))
                             or P.getIanReceiverPreparation(P.getIanRelevantReceiver()) == nil
                     end,
-                    check = function()
+                    check = function(loop)
+                        if loop.generatedFinalId and not P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop)) then return false end
                         local tune = P.getIanReceiverPreparation(P.getIanRelevantReceiver())
                         return tune and tune.ready or false
                     end,
+                    branch = P.setIlsGeneratedResolutionBranch,
                     action = function(loop)
                         if P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop)) then
                             P.prepareIanReceiver(P.getIanRelevantReceiver())
                         end
                     end,
-                    advice = function() return P.ianReceiverAdvice(P.getIanRelevantReceiver()) end,
-                    confirm = function()
+                    advice = function(loop)
+                        if not P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop)) then return false end
+                        return P.ianReceiverAdvice(P.getIanRelevantReceiver())
+                    end,
+                    confirm = function(loop)
+                        if not P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop)) then return false end
                         local side = P.getIanRelevantReceiver()
                         if not side then return false end
                         return (side == def.MMRCAPTAIN and "Captain" or "Copilot")
@@ -7195,28 +7288,39 @@ function M.fillProcedureTable()
                 },
                 ['set_capt_course'] = {
                     skipIf = function(loop, procData)
+                        if loop.generatedFinalId then
+                            if not P.getSetIlsGeneratedSnapshot(loop) then return false end
+                            return not P.shouldPrepareRnavIan(loop, buildSetIlsPlan(loop))
+                        end
                         return not shouldManageSetIlsCourseSelectors(loop)
                     end,
                     check = function(loop, procData)
                         local pilotcoursenew = getCachedApproachCourse(loop)
                         return get(P.mcppilotcourse) == pilotcoursenew
                     end,
+                    branch = P.setIlsGeneratedResolutionBranch,
                     action = function(loop, procData)
+                        if not shouldManageSetIlsCourseSelectors(loop) then return end
                         local pilotcoursenew = getCachedApproachCourse(loop)
-                        set(P.mcppilotcourse, pilotcoursenew)
+                        if pilotcoursenew ~= nil then set(P.mcppilotcourse, pilotcoursenew) end
                     end,
                     advice = function(loop, procData)
+                        if not shouldManageSetIlsCourseSelectors(loop) then return false end
                         local pilotcoursenew = getCachedApproachCourse(loop)
+                        if pilotcoursenew == nil then return false end
                         return "Set Captain Course " .. helpers.addspaces(helpers.padNumberWithZerosStrict(pilotcoursenew, 3))
                     end,
                     confirm = function(loop, procData)
+                        if not shouldManageSetIlsCourseSelectors(loop) then return false end
                         local pilotcoursenew = getCachedApproachCourse(loop)
+                        if pilotcoursenew == nil then return false end
                         return "Captain Course checked and " .. helpers.addspaces(helpers.padNumberWithZerosStrict(pilotcoursenew, 3))
                     end,
                     nextStep = 'set_fo_course'
                 },
                 ['set_fo_course'] = {
                     skipIf = function(loop, procData)
+                        if loop.generatedFinalId and not P.getSetIlsGeneratedSnapshot(loop) then return false end
                         local navdata = getSetIlsNavdata(loop)
                         if not navdata then return true end
                         if not shouldManageSetIlsCourseSelectors(loop) then return true end
@@ -7235,6 +7339,7 @@ function M.fillProcedureTable()
                         local copilotcoursenew = getCachedApproachCourse(loop)
                         return get(P.mcpcopilotcourse) == copilotcoursenew
                     end,
+                    branch = P.setIlsGeneratedResolutionBranch,
                     action = function(loop, procData)
                         local copilotcoursenew = getCachedApproachCourse(loop)
                         set(P.mcpcopilotcourse, copilotcoursenew)

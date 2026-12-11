@@ -22,6 +22,8 @@ function set(ref, value)
     refs[ref] = value
 end
 local realHelpers = require("helpers")
+local realRefdata = require("refdata")
+local approachStatus = "accepted"
 helpers = {
     logInfoTS = function() end, logDebugTS = function() end,
     resolveApproachGuidanceCapabilities = realHelpers.resolveApproachGuidanceCapabilities,
@@ -30,6 +32,7 @@ helpers = {
     formatILSFrequency = realHelpers.formatILSFrequency,
     formatRunwayDesignator = realHelpers.formatRunwayDesignator,
     headingdiff = realHelpers.headingdiff,
+    padNumberWithZerosStrict = realHelpers.padNumberWithZerosStrict,
     conditionalSpeakStringMode = function() return speechMode end,
     clearSpeakStringSink = function() return true end,
     tableToStringOrValue = tostring, findApproachDME = function() return nil end,
@@ -40,7 +43,8 @@ helpers = {
 }
 package.loaded.helpers = helpers
 package.loaded.refdata = {
-    getApproachRefForContext = function() return snapshot, navdata, "accepted" end,
+    getApproachRefForContext = function() return snapshot, navdata, approachStatus end,
+    isApproachRefGeneratedFinal = realRefdata.isApproachRefGeneratedFinal,
     isApproachRefCourseOnlyNonPrecision = function() return false end
 }
 local def = require("definitions")
@@ -84,6 +88,7 @@ yal.saveLoopState = function() end
 yal.isArrivalBelow2500Gate = function() return false end
 
 local function fixture(advice, mmr, api)
+    approachStatus = "accepted"
     yal.conditionalSpeech:clear()
     refs = {
         mmr = mmr and def.ON or def.OFF, lpv = def.ON, ianOff = def.OFF, ilsOff = def.OFF,
@@ -446,4 +451,153 @@ steps.prepare_ian_source.action(loop)
 assert(refs.nav1 == 11320 and refs.nav1Standby == 11030 and refs.captStandby == nil,
     "repairing a stale sim NAV mirror must preserve the already selected MMR VOR")
 
-print("test_ian_preparation: all checks passed")
+do
+    local function generatedFixture(advice, mmr)
+        local active, procedureSteps, index = fixture(advice, mmr, true)
+        refs.runway, refs.app = "08", "RW08"
+        refs.ianInfo, refs.facCourse, refs.facTrack = 0, 0, 0
+        snapshot.api_version, snapshot.procedure_id, snapshot.runway = 4, "RW08", "08"
+        snapshot.nav_valid, snapshot.course_valid, snapshot.course_deg = false, false, 0
+        snapshot.procedure_class_valid, snapshot.ian_eligible = false, false
+        snapshot.selection_origin, snapshot.generated_group_valid = "FMC_RUNWAY_EXTENSION", true
+        snapshot.generated_final_id, snapshot.generated_final_valid = "Final:aB|route2", true
+        snapshot.generated_final_course_true_deg, snapshot.generated_ian_capable = 82.4, true
+        snapshot.generated_mcp_course_valid, snapshot.generated_mcp_course_mag_deg = false, 0
+        snapshot.generated_fac_display_mask, snapshot.generated_gp_display_mask = 0, 0
+        navdata = nil
+        assert(procedureSteps.find_navdata.branch(active) == "announce_no_approach")
+        assert(procedureSteps.announce_heading_only.skipIf(active))
+        assert(procedureSteps.finish_approach_course_only.branch(active) == "view_main_panel")
+        return active, procedureSteps, index
+    end
+    local function queueAdvice(active, procedureSteps, name)
+        active.currentStepName = name
+        local text = assert(procedureSteps[name].advice(active))
+        yal.queueProcedureAdvice(active, def.SETILSPROCEDURE, name, procedureSteps[name], text)
+        return assert(yal.conditionalSpeech.records[yal.procedureSpeechKey(def.SETILSPROCEDURE, name, "advice")]), text
+    end
+
+    for _, advice in ipairs({ false, true }) do
+        for _, mmr in ipairs({ false, true }) do
+            local active, procedureSteps, index = generatedFixture(advice, mmr)
+            assert(not procedureSteps.prepare_ian_source.skipIf(active), "NAV preparation must precede MCP/diamond proof")
+            if advice then
+                assert(procedureSteps.prepare_ian_source.advice(active):find("Captain", 1, true))
+                assert(#writes == 0)
+            else
+                procedureSteps.prepare_ian_source.action(active)
+                assert(refs.nav1 == 10800 and refs.nav2 == 10990)
+            end
+            active.currentStepName, active.lastStepName = "set_capt_course", nil
+            refs.time = refs.time + 10
+            yal.runProcedureLoop(index)
+            assert(active.currentStepName == "set_capt_course", "pending MCP proof must wait, not skip or finish")
+            assert(procedureSteps.set_capt_course.advice(active) == false)
+            assert(refs.captCourse == 0, "plan TRUE must never become MCP MAG")
+            snapshot.generated_mcp_course_valid, snapshot.generated_mcp_course_mag_deg = true, 78
+            if advice then
+                local _, text = queueAdvice(active, procedureSteps, "set_capt_course")
+                assert(text:find("078", 1, true), "course advice uses the actual APP target")
+                assert(refs.captCourse == 0)
+            else
+                procedureSteps.set_capt_course.action(active)
+                assert(refs.captCourse == 78 and refs.foCourse == 180)
+            end
+            assert(procedureSteps.set_fo_course.skipIf(active), "generated final retains Captain-only course policy")
+        end
+    end
+
+    local active, procedureSteps = generatedFixture(false, true)
+    snapshot.generated_mcp_course_valid, snapshot.generated_mcp_course_mag_deg = true, 0
+    refs.captCourse = 95
+    procedureSteps.set_capt_course.action(active)
+    assert(refs.captCourse == 0 and procedureSteps.set_capt_course.check(active), "valid zero target is actionable")
+    snapshot.generated_mcp_course_mag_deg = 359
+    procedureSteps.set_capt_course.action(active)
+    assert(refs.captCourse == 359, "dynamic course is refreshed, not cached from initial resolution")
+    refs.vhfSource = 1
+    procedureSteps.prepare_ian_source.action(active)
+    assert(refs.nav2 == 10800 and refs.nav1 == 11030, "existing relevant-receiver routing is preserved")
+
+    active, procedureSteps = generatedFixture(false, true)
+    refs.app, snapshot.procedure_id = "R08", "R08"
+    snapshot.course_valid, snapshot.course_deg = true, 95
+    snapshot.generated_mcp_course_valid, snapshot.generated_mcp_course_mag_deg = true, 78
+    assert(procedureSteps.find_navdata.branch(active) == "announce_no_approach")
+    procedureSteps.set_capt_course.action(active)
+    assert(refs.captCourse == 78, "provenance, not name prefix or a legacy cached course, selects generated MCP data")
+
+    for _, change in ipairs({ "identity", "mod", "source", "group", "capability", "selection", "api" }) do
+        active, procedureSteps = generatedFixture(true, true)
+        snapshot.generated_mcp_course_valid, snapshot.generated_mcp_course_mag_deg = true, 78
+        local record = queueAdvice(active, procedureSteps, "set_capt_course")
+        if change == "identity" then snapshot.generated_final_id = "DifferentFinal" end
+        if change == "mod" then approachStatus = "mod_pending" end
+        if change == "source" then snapshot.generated_final_valid = false end
+        if change == "group" then snapshot.generated_group_valid = false end
+        if change == "capability" then snapshot.generated_ian_capable = false end
+        if change == "selection" then refs.app = "RW26" end
+        if change == "api" then approachStatus = "absent" end
+        yal.refreshConditionalSpeech()
+        assert(not yal.conditionalSpeech:valid(record), change .. " withdraws stale course advice")
+        procedureSteps.set_capt_course.action(active)
+        procedureSteps.prepare_ian_source.action(active)
+        assert(#writes == 0, change .. " must not apply stale course or receiver changes")
+        if change ~= "capability" then
+            assert(procedureSteps.set_capt_course.branch(active) == "find_navdata")
+        end
+    end
+
+    active, procedureSteps = generatedFixture(true, true)
+    snapshot.generated_mcp_course_valid, snapshot.generated_mcp_course_mag_deg = true, 78
+    local record = queueAdvice(active, procedureSteps, "set_capt_course")
+    snapshot.generated_fac_display_mask, snapshot.generated_gp_display_mask = 1, 0
+    assert(yal.conditionalSpeech:valid(record), "display offers are not a course/arming gate")
+    snapshot.generated_mcp_course_mag_deg = 79
+    yal.refreshConditionalSpeech()
+    assert(not yal.conditionalSpeech:valid(record), "a changed MCP target withdraws the old number")
+    record = queueAdvice(active, procedureSteps, "set_capt_course")
+    snapshot.generated_mcp_course_valid, snapshot.generated_mcp_course_mag_deg = false, 0
+    yal.refreshConditionalSpeech()
+    assert(not yal.conditionalSpeech:valid(record), "proof loss withdraws advice without substituting TRUE")
+    assert(not procedureSteps.set_capt_course.skipIf(active), "same-final proof may recover in this step")
+    snapshot.generated_mcp_course_valid, snapshot.generated_mcp_course_mag_deg = true, 78
+    record = queueAdvice(active, procedureSteps, "set_capt_course")
+    snapshot.generated_final_id = "NewFinalSameWords"
+    assert(procedureSteps.set_capt_course.branch(active) == "find_navdata")
+    assert(procedureSteps.find_navdata.branch(active) == "announce_no_approach")
+    assert(not yal.conditionalSpeech:valid(record), "re-resolution retires old identity even if the course text matches")
+    assert(active.generatedFinalId == "NewFinalSameWords")
+end
+
+-- Real Below-10000 and Set-ILS definitions must not deadlock on different views.
+for _, advice in ipairs({ false, true }) do
+    for _, api in ipairs({ false, true }) do
+        for _, xcamera in ipairs({ false, true }) do
+            local main = fixture(advice, false, api)
+            yal.configvalues[def.CONFIGVIEWCHANGES] = def.ON
+            yal.configvalues[def.CONFIGVIEWMAINPANEL] = 1
+            yal.configvalues[def.CONFIGVIEWOVERHEADPANEL] = 10
+            yal.tirespeed, refs.tires = "tires", 0
+            yal.previousview, yal.xcamerastatus = -1, xcamera and "installed" or nil
+            main.currentStepName, main.lastStepName = "view_main_panel", nil
+            local overhead = yal.loopStateTables[1]
+            overhead.lock, overhead.stepindex, overhead.currentStepName = def.ALTITUDEB10000PROCEDURE, 1, "set_view_overhead"
+            yal.runProcedureLoop(1)
+            yal.runProcedureLoop(3)
+            assert(overhead.currentStepName == "set_view_overhead" and main.currentStepName == "view_main_panel",
+                "real procedures retain their existing yield after requesting a camera")
+            yal.runProcedureLoop(1)
+            yal.runProcedureLoop(3)
+            assert(overhead.currentStepName == "set_seatbelts_on" and main.currentStepName == "prepare_ian_source",
+                "real overhead/main steps advance in Auto/Advice with API/upstream and X-Camera/quick looks")
+            local commands = 0
+            for _, entry in ipairs(yal.commandtable) do
+                if entry[1] == def.COMMAND then commands = commands + 1 end
+            end
+            assert(commands == 3 and #writes == 0, "normalization plus two camera selections, no unsolicited aircraft writes")
+        end
+    end
+end
+
+print("test_ian_preparation: published, generated-final and concurrent-view checks passed")

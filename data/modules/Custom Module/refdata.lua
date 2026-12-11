@@ -44,6 +44,11 @@ local APPROACH_REF_V3_FIELDS = {
 local APPROACH_REF_SCAT_FIELDS = {
     "scat_selected", "scat_available", "scat_ident", "scat_channel", "scat_course_mag"
 }
+local APPROACH_REF_GENERATED_FIELDS = {
+    "selection_origin", "generated_final_id", "generated_final_valid",
+    "generated_final_course_true_deg", "generated_ian_capable", "generated_mcp_course_valid",
+    "generated_mcp_course_mag_deg", "generated_fac_display_mask", "generated_gp_display_mask"
+}
 
 local STATUS_NAMES = {
     [0] = "idle",
@@ -444,6 +449,34 @@ local function readApproachRefSnapshot(refs)
                 snapshot.scat_course_mag = number("scat_course_mag")
             end
 
+            snapshot.generated_fields_available = (tonumber(apiVersion) or 0) >= 4
+            for _, field in ipairs(APPROACH_REF_GENERATED_FIELDS) do
+                if not refs[field] or not isProperty(refs[field]) then
+                    snapshot.generated_fields_available = false
+                end
+            end
+            if snapshot.generated_fields_available then
+                snapshot.selection_origin = approachRefText(readString(refs.selection_origin))
+                -- Opaque identity: retain case, punctuation and geometry bytes.
+                snapshot.generated_final_id = readString(refs.generated_final_id)
+                snapshot.generated_fields_readable = true
+                for _, field in ipairs(APPROACH_REF_GENERATED_FIELDS) do
+                    if field ~= "selection_origin" and field ~= "generated_final_id" then
+                        local value = readNumber(refs[field])
+                        if not value or value ~= value or value == math.huge or value == -math.huge then
+                            snapshot.generated_fields_readable = false
+                        end
+                        snapshot[field] = value
+                    end
+                end
+                for _, field in ipairs({ "generated_final_valid", "generated_ian_capable", "generated_mcp_course_valid" }) do
+                    if snapshot[field] ~= 0 and snapshot[field] ~= 1 then
+                        snapshot.generated_fields_readable = false
+                    end
+                    snapshot[field] = snapshot[field] == 1
+                end
+            end
+
             local seqAfterRaw = readNumber(refs.update_seq)
             local seqAfter = seqAfterRaw and math.floor(seqAfterRaw + 0.5) or nil
             if numericReadOk and seqAfter == seqBefore and (seqAfter % 2) == 0 then
@@ -454,10 +487,37 @@ local function readApproachRefSnapshot(refs)
     return nil, "unstable_snapshot"
 end
 
+local function approachRefGeneratedGroupValid(snapshot)
+    if not snapshot.generated_fields_available or not snapshot.generated_fields_readable then return false end
+    local origin, id = snapshot.selection_origin, snapshot.generated_final_id
+    if origin ~= "" and origin ~= "CIFP_PROCEDURE" and origin ~= "FMC_RUNWAY_ONLY"
+        and origin ~= "FMC_RUNWAY_EXTENSION" then return false end
+    if not snapshot.selected and origin ~= "" then return false end
+    local course = snapshot.generated_final_course_true_deg
+    local mcp = snapshot.generated_mcp_course_mag_deg
+    local fac, gp = snapshot.generated_fac_display_mask, snapshot.generated_gp_display_mask
+    if course < 0 or course >= 360 or mcp < 0 or mcp >= 360 or mcp % 1 ~= 0
+        or fac < 0 or fac > 3 or fac % 1 ~= 0 or gp < 0 or gp > 3 or gp % 1 ~= 0 then return false end
+    if not snapshot.generated_final_valid then
+        return id == "" and course == 0 and not snapshot.generated_ian_capable
+            and not snapshot.generated_mcp_course_valid and mcp == 0 and fac == 0 and gp == 0
+            and origin ~= "FMC_RUNWAY_EXTENSION"
+    end
+    if not snapshot.selected or origin ~= "FMC_RUNWAY_EXTENSION" or id == "" then return false end
+    if not snapshot.generated_mcp_course_valid and mcp ~= 0 then return false end
+    if (snapshot.generated_mcp_course_valid or fac ~= 0 or gp ~= 0)
+        and not snapshot.generated_ian_capable then return false end
+    return true
+end
+
 local function approachRefSnapshotValid(snapshot)
     if not snapshot or (tonumber(snapshot.api_version) or 0) < MIN_APPROACH_REF_API_VERSION then
         return false, "version"
     end
+    -- A malformed optional extension cannot authorize generated-final work;
+    -- it does not change the legacy fields' independent validity contract.
+    snapshot.generated_group_valid = (tonumber(snapshot.api_version) or 0) >= 4
+        and approachRefGeneratedGroupValid(snapshot)
 
     local frequency = tonumber(snapshot.frequency_raw) or 0
     local frequencyMhz = tonumber(snapshot.frequency_mhz) or 0
@@ -579,6 +639,13 @@ function M.isApproachRefCourseOnlyNonPrecision(snapshot)
     return isApproachRefV2CourseOnlyType(snapshot)
         and snapshot.selected == true
         and snapshot.nav_valid ~= true
+end
+
+function M.isApproachRefGeneratedFinal(snapshot)
+    return snapshot ~= nil and (tonumber(snapshot.api_version) or 0) >= 4
+        and snapshot.generated_group_valid == true and snapshot.selected == true
+        and snapshot.selection_origin == "FMC_RUNWAY_EXTENSION"
+        and snapshot.generated_final_valid == true and snapshot.procedure_type == "RNAV"
 end
 
 local function approachRefContextMatches(snapshot, context)
@@ -2063,7 +2130,8 @@ function M.getApproachRefForContext(context)
                     tostring(snapshot.procedure_class_valid), tostring(snapshot.rnp_ar), tostring(snapshot.ian_eligible)
                 }, "|")
                 logOnce(
-                    "approach-ref-selected-" .. key,
+                    M.isApproachRefGeneratedFinal(snapshot) and "approach-ref-generated-selected"
+                        or "approach-ref-selected-" .. key,
                     "ApproachRefAdapter selected seq=" .. tostring(snapshot.update_seq)
                         .. " procedure=" .. tostring(snapshot.procedure_id)
                         .. " procedureType=" .. tostring(snapshot.procedure_type)
@@ -2081,7 +2149,11 @@ function M.getApproachRefForContext(context)
                         .. " courseOnlyNonPrecision=" .. tostring(snapshot.course_only_non_precision)
                         .. " scatAvailable=" .. tostring(snapshot.scat_available)
                         .. " scatChannel=" .. tostring(snapshot.scat_channel)
-                        .. " scatCourse=" .. tostring(snapshot.scat_course_mag),
+                        .. " scatCourse=" .. tostring(snapshot.scat_course_mag)
+                        .. " generatedGroupValid=" .. tostring(snapshot.generated_group_valid)
+                        .. " selectionOrigin=" .. tostring(snapshot.selection_origin)
+                        .. " generatedMcpValid=" .. tostring(snapshot.generated_mcp_course_valid)
+                        .. " generatedMcpCourse=" .. tostring(snapshot.generated_mcp_course_mag_deg),
                     true
                 )
                 return snapshot, entry, "accepted"

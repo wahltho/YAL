@@ -657,4 +657,88 @@ yal.getEfisVorSelectorPosition = function() return 0 end
 assert(not setIls.steps.set_capt_efis_vor2.skipIf(loop) and not setIls.steps.set_fo_efis_vor2.skipIf(loop),
     "confirmed SCAT supporting VOR uses existing Captain/FO EFIS VOR2 checks")
 
-print("test_approach_ref_v2: API v2/v3 and optional SCAT checks passed")
+do
+    local generated = copy(v1Rnav)
+    generated.api_version, generated.procedure_id, generated.runway = 4, "RW08", "08"
+    generated.airport, generated.course_valid, generated.course_deg = "LGML", false, 0
+    generated.course_reference = ""
+    generated.selection_origin = "FMC_RUNWAY_EXTENSION"
+    generated.generated_final_id = "Final:aB|route2|opaque"
+    generated.generated_final_valid, generated.generated_ian_capable = true, true
+    generated.generated_final_course_true_deg = 82.4
+    generated.generated_mcp_course_valid, generated.generated_mcp_course_mag_deg = true, 78
+    generated.generated_fac_display_mask, generated.generated_gp_display_mask = 1, 1
+    generated.procedure_class_valid, generated.rnp_ar, generated.ian_eligible = false, false, false
+
+    local function readGenerated(changes, missing)
+        local input, bindings = copy(generated), {}
+        for field, value in pairs(changes or {}) do input[field] = value end
+        for field, value in pairs(input) do
+            if field ~= missing then
+                local ref = "generated-test/" .. field
+                bindings[field] = ref
+                values[ref] = type(value) == "boolean" and (value and 1 or 0) or value
+            end
+        end
+        return readSnapshot(bindings), bindings
+    end
+
+    local current = assert(readGenerated())
+    assert(validate(current) and realRefdata.isApproachRefGeneratedFinal(current))
+    assert(current.generated_final_id == generated.generated_final_id, "opaque final identity must not be normalized")
+    assert(not current.course_valid and not current.nav_valid and not current.procedure_class_valid)
+    assert(toNavEntry(current) == nil, "generated final must not fabricate a primary NAV/FAS record")
+    for _, mcp in ipairs({ 0, 359 }) do
+        current = assert(readGenerated({ generated_mcp_course_mag_deg = mcp }))
+        assert(validate(current) and realRefdata.isApproachRefGeneratedFinal(current))
+        assert(current.generated_mcp_course_valid and current.generated_mcp_course_mag_deg == mcp)
+    end
+    current = assert(readGenerated({ generated_mcp_course_valid = false, generated_mcp_course_mag_deg = 0,
+        generated_fac_display_mask = 0, generated_gp_display_mask = 0 }))
+    assert(validate(current) and realRefdata.isApproachRefGeneratedFinal(current), "plan may precede MCP/display proof")
+    current = assert(readGenerated({ generated_gp_display_mask = 0 }))
+    assert(validate(current) and current.generated_mcp_course_valid, "GP offer loss does not invalidate independent MCP proof")
+
+    for _, change in ipairs({
+        { generated_final_valid = false }, { generated_final_id = "" },
+        { selection_origin = "CIFP_PROCEDURE" }, { selection_origin = "UNKNOWN" },
+        { generated_mcp_course_valid = false }, { generated_ian_capable = false },
+        { generated_mcp_course_mag_deg = 360 }, { generated_mcp_course_mag_deg = -1 },
+        { generated_mcp_course_mag_deg = 78.1 }, { generated_final_course_true_deg = 360 },
+        { generated_final_course_true_deg = 0 / 0 }, { generated_final_course_true_deg = math.huge },
+        { generated_fac_display_mask = 4 }, { generated_gp_display_mask = 0.5 },
+        { generated_final_valid = 2 }, { generated_ian_capable = -1 }, { generated_mcp_course_valid = 2 }
+    }) do
+        current = assert(readGenerated(change))
+        assert(validate(current), "optional group failure must preserve independently valid legacy payload")
+        assert(not current.generated_group_valid and not realRefdata.isApproachRefGeneratedFinal(current))
+    end
+    for _, missing in ipairs({ "selection_origin", "generated_final_id", "generated_final_valid",
+        "generated_final_course_true_deg", "generated_ian_capable", "generated_mcp_course_valid",
+        "generated_mcp_course_mag_deg", "generated_fac_display_mask", "generated_gp_display_mask" }) do
+        current = assert(readGenerated(nil, missing))
+        assert(validate(current) and not realRefdata.isApproachRefGeneratedFinal(current), missing .. " is required")
+    end
+    current = assert(readGenerated({ api_version = 3 }))
+    assert(validate(current) and not realRefdata.isApproachRefGeneratedFinal(current), "older APIs never authorize generated work")
+    assert(readGenerated({ update_seq = 3 }) == nil, "odd snapshot must not be accepted")
+
+    local _, bindings = readGenerated()
+    local originalGet, reads = get, 0
+    get = function(ref)
+        if ref == bindings.update_seq then reads = reads + 1; return reads * 2 end
+        return originalGet(ref)
+    end
+    local unstable = readSnapshot(bindings)
+    get = originalGet
+    assert(unstable == nil, "changing snapshot must not be accepted")
+
+    local published = { selection_origin = "CIFP_PROCEDURE", generated_final_id = "",
+        generated_final_valid = false, generated_final_course_true_deg = 0, generated_ian_capable = false,
+        generated_mcp_course_valid = false, generated_mcp_course_mag_deg = 0,
+        generated_fac_display_mask = 0, generated_gp_display_mask = 0 }
+    current = assert(readGenerated(published))
+    assert(validate(current) and current.generated_group_valid and not realRefdata.isApproachRefGeneratedFinal(current))
+end
+
+print("test_approach_ref_v2: API v2/v3/v4 and optional SCAT checks passed")
