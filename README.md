@@ -1,5 +1,5 @@
 # Yet Another Linda (YAL)
-**Version 4.9b1** (beta development; latest stable: 4.8)
+**Version 4.9b1** (beta; latest stable: 4.8)
 
 *(C) WAHLTHO 2023-2026*
 
@@ -57,6 +57,13 @@ YAL automates or advises normal cockpit flows for the Zibo 737 and provides addi
 - Taxi map, taxi routing, taxi guidance and experimental auto taxiing
 - Weather, METAR and runway/RVR related assistance
 - Optional update checks for YAL and Zibo
+
+## Changes in 4.9b1
+- Added optional Hoppie/SayIntentions provider settings with separate masked credentials and visible Helper status. SayIntentions requires a compatible YAL Hoppie Helper configuration API v1; Hoppie remains the default.
+- Hardened settings saves and provider publication so failed saves cannot activate an incomplete configuration. Provider changes require a full X-Plane restart.
+- Fixed distinct Helper voice events being suppressed when their texts are identical; legacy Hoppie and normal speech deduplication remain unchanged.
+- Upstream Zibo, older Helpers and YAL without Helper remain supported.
+- Updated the included PDF manual.
 
 ## Changes in 4.8
 - Stable release incorporating the 4.8 beta series and subsequent fixes.
