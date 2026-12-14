@@ -8,7 +8,7 @@ sasl = {
     getXPlanePath = function() return "/tmp/X-Plane" end,
     getProjectPath = function() return "/tmp/YAL" end,
     readConfig = function()
-        return { CUSTOMAPPROACHCALC = 1 }
+        return migratedSettings or { CUSTOMAPPROACHCALC = 1 }
     end,
     writeConfig = function(_, _, values)
         migratedSettings = values
@@ -24,7 +24,14 @@ function get(ref) return values[ref] end
 function set(ref, value) values[ref] = value end
 
 local def = require("definitions")
+local realRename = os.rename
+os.rename = function(from, to)
+    local path = def.XPOUTPUTPATH .. "preferences" .. def.OSSEPARATOR .. "YAL.prf"
+    if from == path .. ".tmp" and to == path then return true end
+    return realRename(from, to)
+end
 local settings = require("settings")
+os.rename = realRename
 
 assert(settings.appSettings.CUSTOMAPPROACHCALC == nil, "retired setting must not remain in memory")
 assert(migratedSettings and migratedSettings.CUSTOMAPPROACHCALC == nil, "retired setting must be removed on write")

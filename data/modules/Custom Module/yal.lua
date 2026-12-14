@@ -1373,7 +1373,7 @@ local function checkHoppieVoiceMessages()
             P.lastAtisUnavailableIcao = pending.icao
             P.lastAtisUnavailableTime = now
         end
-        P.commandtableentry(def.TEXT, text)
+        P.commandtableentry(def.TEXT, text, pending.event and pending.event.key, nil, nil, nil, pending.event)
     end
     local seq_ref = P.hoppie.voice_seq
     local use_seq = (seq_ref and isProperty(seq_ref))
@@ -1382,6 +1382,11 @@ local function checkHoppieVoiceMessages()
         return
     end
     local count = get(count_ref) or 0
+    if P.hoppieVoiceCounterRef ~= count_ref then
+        P.hoppieVoiceCounterRef = count_ref
+        P.lastHoppieVoiceSeq, P.lastHoppiePollCount = nil, nil
+        P.pendingAtisUnavailable = nil
+    end
     if use_seq then
         if P.lastHoppieVoiceSeq == nil then
             P.lastHoppieVoiceSeq = count
@@ -1404,6 +1409,12 @@ local function checkHoppieVoiceMessages()
             return
         end
         P.lastHoppiePollCount = count
+    end
+    local event = nil
+    if use_seq then
+        P.hoppieVoiceEventSerial = (P.hoppieVoiceEventSerial or 0) + 1
+        event = { kind = "hoppie_sequence", id = P.hoppieVoiceEventSerial,
+            key = "hoppie.voice:" .. tostring(P.hoppieVoiceEventSerial) }
     end
     local from = P.hoppie.poll_message_from and helpers.forceCleanString(get(P.hoppie.poll_message_from) or "") or ""
     local msg_type = P.hoppie.poll_message_type and helpers.forceCleanString(get(P.hoppie.poll_message_type) or "") or ""
@@ -1480,7 +1491,7 @@ local function checkHoppieVoiceMessages()
                 end
             end
         end
-        if isAtisUnavailable then
+        if isAtisUnavailable and not use_seq then
             local ignore = {
                 IVAOATIS = true,
                 VATATIS = true,
@@ -1540,7 +1551,8 @@ local function checkHoppieVoiceMessages()
                     packet = packet,
                     from = from,
                     msg_type = msg_type,
-                    time = now
+                    time = now,
+                    event = event
                 }
                 if helpers and helpers.logInfoTS then
                     helpers.logInfoTS("HoppieVoice: defer secondary ATIS not available " .. icao)
@@ -1574,10 +1586,10 @@ local function checkHoppieVoiceMessages()
         return
     end
     local now = os.time()
-    if P.lastHoppieVoiceMsg == text and P.lastHoppieVoiceTime and (now - P.lastHoppieVoiceTime) < 30 then
+    if not use_seq and P.lastHoppieVoiceMsg == text and P.lastHoppieVoiceTime and (now - P.lastHoppieVoiceTime) < 30 then
         return
     end
-    if packet ~= "" then
+    if not use_seq and packet ~= "" then
         local packet_key = string.lower(packet)
         if P.lastHoppiePacket == packet_key and P.lastHoppiePacketTime and (now - P.lastHoppiePacketTime) < 30 then
             if helpers and helpers.logInfoTS then
@@ -1592,7 +1604,7 @@ local function checkHoppieVoiceMessages()
         P.lastHoppiePacket = string.lower(packet)
         P.lastHoppiePacketTime = now
     end
-    P.commandtableentry(def.TEXT, text)
+    P.commandtableentry(def.TEXT, text, event and event.key, nil, nil, nil, event)
 end
 
 local function signalReloadDataref(reason)
@@ -3411,6 +3423,14 @@ function P.initDataref()
         return handle
     end
     P.hoppie = {}
+    -- Incomplete first: a retained legacy key must not arm Hoppie during an SI reload.
+    P.hoppie.config_seq = ensureHoppieNumber(def.APPNAMEPREFIX .. "/hoppie/config_seq", 0)
+    set(P.hoppie.config_seq, 0)
+    P.hoppie.logon = ensureHoppieString(def.APPNAMEPREFIX .. "/hoppie/logon", "")
+    set(P.hoppie.logon, "")
+    P.hoppie.network = ensureHoppieString(def.APPNAMEPREFIX .. "/hoppie/network", "")
+    P.hoppie.si_logon = ensureHoppieString(def.APPNAMEPREFIX .. "/hoppie/si_logon", "")
+    P.publishedHoppieConfig = nil
     P.hoppie.send_queue = ensureHoppieString("hoppiebridge/send_queue", "")
     P.hoppie.send_message_to = ensureHoppieString("hoppiebridge/send_message_to", "")
     P.hoppie.send_message_type = ensureHoppieString("hoppiebridge/send_message_type", "")
@@ -3425,7 +3445,6 @@ function P.initDataref()
     P.hoppie.poll_queue_clear = ensureHoppieNumber("hoppiebridge/poll_queue_clear", 0)
     P.hoppie.poll_freq_fast = ensureHoppieNumber("hoppiebridge/poll_frequency_fast", 0)
     P.hoppie.comm_ready = ensureHoppieNumber("hoppiebridge/comm_ready", 0)
-    P.hoppie.logon = ensureHoppieString(def.APPNAMEPREFIX .. "/hoppie/logon", "")
     P.hoppie.debug_level = ensureHoppieNumber(def.APPNAMEPREFIX .. "/hoppie/debug_level", 1)
     P.hoppie.status = ensureHoppieString(def.APPNAMEPREFIX .. "/hoppie/status", "")
     P.hoppie.last_error = ensureHoppieString(def.APPNAMEPREFIX .. "/hoppie/last_error", "")
@@ -3434,6 +3453,10 @@ function P.initDataref()
     P.hoppie.poll_count = ensureHoppieNumber(def.APPNAMEPREFIX .. "/hoppie/poll_count", 0)
     P.hoppie.voice_seq = ensureHoppieNumber(def.APPNAMEPREFIX .. "/hoppie/voice_seq", 0)
     P.hoppie.voice_text = ensureHoppieString(def.APPNAMEPREFIX .. "/hoppie/voice_text", "")
+    P.lastHoppieVoiceSeq = get(P.hoppie.voice_seq)
+    P.lastHoppiePollCount = get(P.hoppie.poll_count)
+    P.hoppieVoiceCounterRef = P.hoppie.voice_seq
+    P.pendingAtisUnavailable = nil
 
     if P.hoppie.debug_level then
         local level = sasl.getLogLevel() == LOG_DEBUG and 3 or 1
@@ -4409,6 +4432,59 @@ function P.HoppieHelperIsInstalled()
     return false
 end
 
+function P.refreshHoppieHelperStatus()
+    local now = os.time()
+    if P.hoppieStatusCheckedAt == now then return end
+    P.hoppieStatusCheckedAt = now
+    local status = { available = false, state = "Helper unavailable" }
+    if P.HoppieHelperIsInstalled() then
+        local refs = {}
+        for _, name in ipairs({ "helper_api_version", "active_network", "config_source", "config_state" }) do
+            local path = def.APPNAMEPREFIX .. "/hoppie/" .. name
+            local kind = name == "helper_api_version" and TYPE_INT or TYPE_STRING
+            if sasl.findDataRef(path, kind, true) then
+                local ref = globalProperty(path)
+                if isProperty(ref) then refs[name] = ref end
+            end
+        end
+        local ok, version, active, source, state = pcall(function()
+            return get(refs.helper_api_version), get(refs.active_network),
+                get(refs.config_source), get(refs.config_state)
+        end)
+        if ok and version == 1 and type(active) == "string" and type(source) == "string" and type(state) == "string" then
+            status = { available = true, active = helpers.forceCleanString(active),
+                source = helpers.forceCleanString(source), state = helpers.forceCleanString(state) }
+        else
+            status.state = "Helper has no compatible provider API"
+        end
+    end
+    settings.hoppieHelperStatus = status
+end
+
+function P.publishHoppieConfiguration(values)
+    local refs = P.hoppie
+    if not refs or not refs.config_seq or settings.hoppieConfigError then return false end
+    local valid = settings.validateHoppieSettings(values)
+    if not valid then return false end
+    local network = values[def.CONFIGHOPPIENETWORK] or "HOPPIE"
+    local logon = network == "HOPPIE" and tostring(values[def.CONFIGHOPPIEID] or ""):gsub("%s+", "") or ""
+    local si = values[def.CONFIGHOPPIESIID] or ""
+    if get(refs.config_seq) > 0 and P.publishedHoppieConfig
+        and P.publishedHoppieConfig.network == network and P.publishedHoppieConfig.logon == logon
+        and P.publishedHoppieConfig.si == si then return true end
+    local seq = tonumber(get(refs.config_seq)) or 0
+    seq = seq >= 2147483647 and 1 or math.max(1, seq + 1)
+    set(refs.config_seq, 0)
+    set(refs.network, network)
+    set(refs.logon, logon)
+    set(refs.si_logon, si)
+    set(refs.config_seq, seq)
+    P.publishedHoppieConfig = { network = network, logon = logon, si = si }
+    return true
+end
+
+settings.onSaved = P.publishHoppieConfiguration
+
 --------------------------------------------------------------------------------------------------------------
 function P.YalMaintenanceExecutorIsInstalled()
     local hasHoppieHelper = false
@@ -4747,7 +4823,8 @@ sasl.registerCommandHandler(my_command_yalreset, 0, P.yalreset_)
 --------------------------------------------------------------------------------------------------------------
 function P.readconfig()
 
-    local newSettings = settings.getSettings()
+    local newSettings, readError = settings.getSettings()
+    if readError and next(P.configvalues) ~= nil then return false end
 
     for k in pairs(P.configvalues) do
         P.configvalues[k] = nil
@@ -4757,11 +4834,7 @@ function P.readconfig()
         P.configvalues[k] = v
     end
 
-    if P.hoppie and P.hoppie.logon and isProperty(P.hoppie.logon) then
-        local logon = tostring(P.configvalues[def.CONFIGHOPPIEID] or "")
-        logon = logon:gsub("%s+", "")
-        set(P.hoppie.logon, logon)
-    end
+    if not readError then P.publishHoppieConfiguration(P.configvalues) end
 
     if not P.ziboPortOwnsConfig(def.CONFIGWAKEOVERRIDE)
         and P.wakeoverride and isProperty(P.wakeoverride) then
@@ -4807,7 +4880,7 @@ function P.readconfig()
 
     P.needstempinit = true
 
-    return true
+    return readError == nil
 
 end
 
@@ -5003,9 +5076,9 @@ function P.clearTakeoffReadinessOngoingAdvice()
 end
 
 --------------------------------------------------------------------------------------------------------------
-function P.commandtableentry(state, text, speechKey, speechPolicy, conditional, procedureStatus)
+function P.commandtableentry(state, text, speechKey, speechPolicy, conditional, procedureStatus, speechEvent)
     if P.speechProbeActive then return end
-    if state == def.TEXT and P.procedureSpeechContext and not conditional and not procedureStatus then
+    if state == def.TEXT and P.procedureSpeechContext and not conditional and not procedureStatus and not speechEvent then
         return P.queueProcedureContent(state, text, speechKey)
     end
 
@@ -5019,7 +5092,13 @@ function P.commandtableentry(state, text, speechKey, speechPolicy, conditional, 
 
     if (state ~= def.COMMAND) then
         while (index <= #P.commandtable) do
+            local previousEvent = P.commandtable[index].speechEvent
+            local hoppieEvent = speechEvent and speechEvent.kind == "hoppie_sequence"
+            local previousHoppieEvent = previousEvent and previousEvent.kind == "hoppie_sequence"
+            local sameEvent = (not hoppieEvent and not previousHoppieEvent)
+                or (hoppieEvent and previousHoppieEvent and speechEvent.id == previousEvent.id)
             if (P.commandtable[index][1] == state)
+                and sameEvent
                 and ((P.commandtable[index].conditional ~= nil) == (conditional ~= nil))
                 and ((conditional and P.commandtable[index][3] == effectiveSpeechKey)
                     or (not conditional and ((P.commandtable[index][2] == text)
@@ -5039,11 +5118,13 @@ function P.commandtableentry(state, text, speechKey, speechPolicy, conditional, 
         P.commandtable[newentryindex][3] = effectiveSpeechKey
         P.commandtable[newentryindex][4] = speechPolicy
         P.commandtable[newentryindex].conditional = conditional
+        P.commandtable[newentryindex].speechEvent = speechEvent
     elseif duplicateindex ~= nil then
         P.commandtable[duplicateindex][2] = text
         if effectiveSpeechKey ~= nil then P.commandtable[duplicateindex][3] = effectiveSpeechKey end
         if speechPolicy ~= nil then P.commandtable[duplicateindex][4] = speechPolicy end
         P.commandtable[duplicateindex].conditional = conditional
+        P.commandtable[duplicateindex].speechEvent = speechEvent
     end
 
 end
@@ -13544,11 +13625,11 @@ end
 function P.do_yal()
 
     if settings.newSettingsAvailable then
-        P.readconfig()
-        helpers.logInfoTS("Loading new settings")
+        if P.readconfig() then helpers.logInfoTS("Loading new settings") end
     end
 
     P.syncDebugLogLevel()
+    P.refreshHoppieHelperStatus()
 
     if P.needstempinit then
         P.initializeSharedVariables()

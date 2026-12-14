@@ -5,7 +5,7 @@ local defaultW = 750
 local defaultH = 700
 local lineHeight = 16
 local headerH = 22
-local controlAreaH = 0 -- no control rows like debug
+local controlAreaH = 24 -- settings save/error status
 
 local def = require("definitions")
 local settings = require("settings")
@@ -157,7 +157,15 @@ addCheckbox('IGNOREALLBRIGHTHNESSSETTINGS','IGNOREALLBRIGHTHNESSSETTINGS')
 addCheckbox('BPBINTEGRATION','BPBINTEGRATION')
 addCheckbox('YANSHINTEGRATION','YANSHINTEGRATION')
 addCheckbox('AUTOFUELING','AUTOFUELING')
+items[#items + 1] = { type = "network", key = def.CONFIGHOPPIENETWORK, label = "Transport provider" }
 addText('HOPPIEID','HOPPIEID',0,16)
+items[#items].secret = true
+addText('SI pilot API key', def.CONFIGHOPPIESIID, 0, 256)
+items[#items].secret = true
+items[#items + 1] = { type = "note", label = "SI: pilot API key, not Hoppie/developer key" }
+for _, field in ipairs({ "available", "active", "source", "state", "warning" }) do
+    items[#items + 1] = { type = "hoppie_status", field = field }
+end
 addCheckbox('HOPPIEVOICE','HOPPIEVOICE')
 addCheckbox('AUTOUPDATECHECK','AUTOUPDATECHECK')
 addCheckbox('SHOWBETAUPDATES','SHOWBETAUPDATES')
@@ -227,6 +235,23 @@ local function drawCheckbox(font, x, y, label, checked)
     drawTextLine(font, x + boxSize + 6, y + 2, label, {0.9,0.9,0.95,1})
 end
 
+local function displayText(item, text, boxWidth)
+    if not item.secret then return text end
+    return truncateTextByWidth(string.rep("*", #text), boxWidth - 8)
+end
+
+local function hoppieStatusText(field)
+    local status = settings.hoppieHelperStatus or { state = "Checking Helper" }
+    if field == "available" then return "SayIntentions: " .. (status.available and "available" or "unavailable") end
+    if field == "active" then return "Active provider: " .. ((status.active or "") ~= "" and status.active or "not pinned") end
+    if field == "source" then
+        return status.source == "PREFS" and "Source: Helper prefs override YAL selection"
+            or "Source: " .. (status.source or "unknown")
+    end
+    if field == "state" then return "Transport: " .. (status.state or "unknown") end
+    return settings.hoppieConfigError or settings.hoppieCredentialWarning(settings.appSettings) or "Provider/key changes require X-Plane restart"
+end
+
 -- Component ------------------------------------------------------------------
 function M.newComponent(_)
     local comp = {}
@@ -245,6 +270,15 @@ function M.newComponent(_)
     comp._window = nil
     comp.scrollOffset = 0
     comp.scrollDrag = nil
+
+    function comp:saveValue(key, value)
+        local candidate = {}
+        for k, v in pairs(settings.appSettings) do candidate[k] = v end
+        candidate[key] = value
+        local ok, detail = settings.writeSettings(candidate)
+        self._saveMessage = ok and (detail and ("Saved. " .. detail) or "Settings saved") or detail
+        return ok
+    end
 
     function comp:setWindow(win)
         self._window = win
@@ -329,7 +363,7 @@ function M.newComponent(_)
                     drawTextLine(font, x, yRow, labelText, color)
                     drawRectangle(boxX, yRow - 2, boxW, lineHeight, {0.08,0.08,0.08,0.8})
                     drawFrame(boxX, yRow - 2, boxW, lineHeight, isFocus and {0.95,0.95,0.3,1} or {0.8,0.8,0.8,0.9})
-                    drawTextLine(font, boxX + 4, yRow, val, isFocus and {0.95,0.95,0.3,1} or color)
+                    drawTextLine(font, boxX + 4, yRow, displayText(item, val, boxW), isFocus and {0.95,0.95,0.3,1} or color)
                     layout.hits[#layout.hits + 1] = {
                         kind = "number",
                         item = item,
@@ -350,7 +384,7 @@ function M.newComponent(_)
                     drawTextLine(font, x, yRow, labelText, color)
                     drawRectangle(boxX, yRow - 2, boxW, lineHeight, {0.08,0.08,0.08,0.8})
                     drawFrame(boxX, yRow - 2, boxW, lineHeight, isFocus and {0.95,0.95,0.3,1} or {0.8,0.8,0.8,0.9})
-                    drawTextLine(font, boxX + 4, yRow, val, isFocus and {0.95,0.95,0.3,1} or color)
+                    drawTextLine(font, boxX + 4, yRow, displayText(item, val, boxW), isFocus and {0.95,0.95,0.3,1} or color)
                     layout.hits[#layout.hits + 1] = {
                         kind = "text",
                         item = item,
@@ -416,7 +450,7 @@ function M.newComponent(_)
                     drawTextLine(font, x, yRow, labelText, color)
                     drawRectangle(boxX, yRow - 2, boxW, lineHeight, {0.08,0.08,0.08,0.8})
                     drawFrame(boxX, yRow - 2, boxW, lineHeight, isFocus and {0.95,0.95,0.3,1} or {0.8,0.8,0.8,0.9})
-                    drawTextLine(font, boxX + 4, yRow, val, isFocus and {0.95,0.95,0.3,1} or color)
+                    drawTextLine(font, boxX + 4, yRow, displayText(item, val, boxW), isFocus and {0.95,0.95,0.3,1} or color)
                     layout.hits[#layout.hits + 1] = {
                         kind = "number",
                         item = item,
@@ -434,7 +468,7 @@ function M.newComponent(_)
                     drawTextLine(font, x, yRow, labelText, color)
                     drawRectangle(boxX, yRow - 2, boxW, lineHeight, {0.08,0.08,0.08,0.8})
                     drawFrame(boxX, yRow - 2, boxW, lineHeight, isFocus and {0.95,0.95,0.3,1} or {0.8,0.8,0.8,0.9})
-                    drawTextLine(font, boxX + 4, yRow, val, isFocus and {0.95,0.95,0.3,1} or color)
+                    drawTextLine(font, boxX + 4, yRow, displayText(item, val, boxW), isFocus and {0.95,0.95,0.3,1} or color)
                     layout.hits[#layout.hits + 1] = {
                         kind = "text",
                         item = item,
@@ -443,6 +477,21 @@ function M.newComponent(_)
                         w = colHitW,
                         h = lineHeight
                     }
+                elseif item.type == "network" then
+                    drawTextLine(font, x, yRow, "Desired", color)
+                    for i, network in ipairs({ "HOPPIE", "SAYINTENTIONS" }) do
+                        local boxX, boxW = x + 110 + (i - 1) * 102, 100
+                        local selected = settings.appSettings[item.key] == network
+                        local enabled = network == "HOPPIE" or (settings.hoppieHelperStatus or {}).available == true
+                        drawRectangle(boxX, yRow - 2, boxW, lineHeight, selected and {0.2,0.3,0.3,1} or {0.08,0.08,0.08,0.8})
+                        drawFrame(boxX, yRow - 2, boxW, lineHeight, color)
+                        drawTextLine(font, boxX + 4, yRow, network == "HOPPIE" and "Hoppie" or "SayIntentions", enabled and color or {0.5,0.5,0.5,1})
+                        layout.hits[#layout.hits + 1] = { kind = "network", item = item, value = network,
+                            enabled = enabled, x = boxX, y = yRow - 2, w = boxW, h = lineHeight }
+                    end
+                elseif item.type == "note" or item.type == "hoppie_status" then
+                    drawTextLine(font, x, yRow, truncateTextByWidth(item.type == "note" and item.label
+                        or hoppieStatusText(item.field), colHitW), color)
                 elseif item.type == "slider" then
                     local val = tonumber(settings.appSettings[item.key]) or item.minVal or ""
                     local btnW = 12
@@ -517,6 +566,9 @@ function M.newComponent(_)
         end
 
         comp._layout = layout
+        if self._saveMessage or settings.lastSaveError then
+            drawTextLine(font, 16, 5, truncateTextByWidth(self._saveMessage or settings.lastSaveError, w - 32), color)
+        end
     end
 
     function comp:onMouseDown(x, y, button)
@@ -562,29 +614,30 @@ function M.newComponent(_)
                                 sasl.logDebug("log mode set to DEBUG")
                             end
                         else
-                            settings.appSettings[item.key] = not_(settings.appSettings[item.key])
-                            settings.writeSettings(settings.appSettings)
+                            self:saveValue(item.key, not_(settings.appSettings[item.key]))
                         end
+                        return true
+                    elseif hit.kind == "network" then
+                        if hit.enabled then self:saveValue(item.key, hit.value)
+                        else self._saveMessage = "Not applied: compatible Helper API v1 required for SayIntentions" end
                         return true
                     elseif hit.kind == "number" then
                         self._focus = { key = item.key, minLen = item.minLen or 1, maxLen = item.maxLen or 10, kind = "number" }
                         self._editText = tostring(settings.appSettings[item.key] or "")
                         return true
                     elseif hit.kind == "text" then
-                        self._focus = { key = item.key, minLen = item.minLen or 0, maxLen = item.maxLen or 16, kind = "text" }
+                        self._focus = { key = item.key, minLen = item.minLen or 0, maxLen = item.maxLen or 16, kind = "text", secret = item.secret }
                         self._editText = tostring(settings.appSettings[item.key] or "")
                         return true
                     elseif hit.kind == "slider_minus" then
                         local val = tonumber(settings.appSettings[item.key]) or item.minVal or 0
                         val = math.max(item.minVal or val, val - (item.step or 1))
-                        settings.appSettings[item.key] = val
-                        settings.writeSettings(settings.appSettings)
+                        self:saveValue(item.key, val)
                         return true
                     elseif hit.kind == "slider_plus" then
                         local val = tonumber(settings.appSettings[item.key]) or item.minVal or 0
                         val = math.min(item.maxVal or val, val + (item.step or 1))
-                        settings.appSettings[item.key] = val
-                        settings.writeSettings(settings.appSettings)
+                        self:saveValue(item.key, val)
                         return true
                     end
                 end
@@ -661,11 +714,12 @@ function M.newComponent(_)
             local maxL = self._focus.maxLen or 10
             if #txt >= minL and #txt <= maxL then
                 if kind == "number" then
-                    settings.appSettings[self._focus.key] = settings.normalizeNumberSettingValue(self._focus.key, txt)
+                    self:saveValue(self._focus.key, settings.normalizeNumberSettingValue(self._focus.key, txt))
                 else
-                    settings.appSettings[self._focus.key] = txt
+                    self:saveValue(self._focus.key, txt)
                 end
-                settings.writeSettings(settings.appSettings)
+            else
+                self._saveMessage = "Not applied: input length is invalid"
             end
             self._focus = nil
             self._editText = nil
@@ -679,7 +733,7 @@ function M.newComponent(_)
             local clip = getClipboardText()
             if clip then
                 local maxL = self._focus.maxLen or 16
-                self._editText = filterTextInput(clip, maxL)
+                self._editText = self._focus.key == def.CONFIGHOPPIESIID and tostring(clip) or filterTextInput(clip, maxL)
             end
             return true
         elseif kind == "number" and char and char >= 48 and char <= 57 then
@@ -690,6 +744,11 @@ function M.newComponent(_)
             end
             return true
         elseif kind == "text" and char then
+            if self._focus.key == def.CONFIGHOPPIESIID and char >= 32 and char <= 255 then
+                -- Validate the complete input on save; never silently alter a pilot key.
+                self._editText = (self._editText or "") .. string.char(char)
+                return true
+            end
             local isAlphaNum = (char >= 48 and char <= 57) or (char >= 65 and char <= 90) or (char >= 97 and char <= 122)
             local isExtra = (char == 45 or char == 95)
             if isAlphaNum or isExtra then

@@ -169,10 +169,12 @@ The settings window allows detailed customization of all automatic features.
 - Auto Taxi Guidance (voice): Enables spoken taxi guidance.
 - Auto Taxi Guidance (Visual): Enables the independent taxi popup.
 - Auto Taxiing (Experimental): Enables YAL auto taxiing on supported routes.
-- ATIS/CPDLC to Voice: Speaks supported Hoppie/ATIS content if the helper plugin is installed.
+- ATIS/CPDLC to Voice: Speaks supported Helper publications. Different voice sequences remain separate events even with identical text; legacy poll-count deduplication is unchanged. The mailbox is best-effort, not a lossless queue or an FMC-storage acknowledgement.
 - BetterPushback Integration: Enables BPB plan detection and pushback-aware taxi routing logic.
 - YANSH Integration / YANSH Automatic Fueling: Enables YANSH integration and optional auto-fueling.
-- Hoppie ID: Callsign/login for Hoppie integration.
+- Transport: Hoppie is the default. SayIntentions requires optional YAL Hoppie Helper configuration API v1; older, absent or unsupported Helpers leave SayIntentions unavailable, without preventing normal YAL use or legacy Hoppie integration.
+- Hoppie logon / SI pilot API key: Separate masked credentials. The SI field accepts 1-256 printable ASCII bytes, excluding whitespace, backslash and both quote characters. Use the SI pilot API key, not a Hoppie logon or developer key. Invalid input is not applied. Empty credentials are allowed; clearing the active key saves a blocked configuration. Stored Hoppie credentials remain intact when selecting SI, but are never published as the SI legacy logon.
+- Helper status: The selector is the desired configuration, not confirmation of the active network. Active provider, configuration source and state are shown separately. Helper preferences may override YAL. Provider, active-key and source changes require a full X-Plane restart; YAL publishes saved changes immediately so the Helper can block obsolete work, but does not switch providers live or fall back automatically. YAL remains usable without Helper or credentials.
 - Show beta updates: Uses the prerelease update feed for beta/RC builds. Keep it off for the stable channel.
 - Check YAL/Zibo updates on startup: Checks for new YAL and Zibo versions during X-Plane startup and shows a popup if an update is available.
 - Sim exit after Pause at TOD (0-9999 sec): Delay before auto-save/quit after TOD pause.

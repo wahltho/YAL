@@ -19,6 +19,8 @@ local settingsDefinition = {
     [def.CONFIGTRIMADVICEPOPUP] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGAUTOFUELING] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGHOPPIEID] = { dvalue = "" , type = "string", minLen = 0, maxLen = 16 },
+    [def.CONFIGHOPPIENETWORK] = { dvalue = "HOPPIE", type = "string" },
+    [def.CONFIGHOPPIESIID] = { dvalue = "", type = "string", minLen = 0, maxLen = 256 },
     [def.CONFIGBPBINTEGRATION] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGYANSHINTEGRATION] = { dvalue = 0 , type = "number", min = 0, max = 1 },
 
@@ -179,11 +181,45 @@ end
 
  
 
+local function copySettings(values)
+    local copy = {}
+    for key, value in pairs(values or {}) do copy[key] = value end
+    return copy
+end
+
+function P.validateHoppieSettings(values)
+    local network = values[def.CONFIGHOPPIENETWORK]
+    if network ~= nil and network ~= "HOPPIE" and network ~= "SAYINTENTIONS" then
+        return false, "Not applied: invalid transport provider"
+    end
+    local key = values[def.CONFIGHOPPIESIID]
+    if key ~= nil then
+        if type(key) ~= "string" or #key > 256 then
+            return false, "Not applied: SI pilot API key must be at most 256 ASCII characters"
+        end
+        for i = 1, #key do
+            local byte = key:byte(i)
+            if byte < 33 or byte > 126 or byte == 34 or byte == 39 or byte == 92 then
+                return false, "Not applied: SI key contains whitespace or unsupported characters"
+            end
+        end
+    end
+    return true
+end
+
+function P.hoppieCredentialWarning(values)
+    local network = values[def.CONFIGHOPPIENETWORK] or "HOPPIE"
+    local key = network == "SAYINTENTIONS" and def.CONFIGHOPPIESIID or def.CONFIGHOPPIEID
+    if (values[key] or "") == "" then
+        return "YAL key is empty; desired configuration is blocked"
+    end
+end
+
 local function checkSettings(tableTocheck)
 
     if tableTocheck == nil then
         sasl.logDebug("No settings found, returning default")
-        return defaultSettings, true
+        return copySettings(defaultSettings), true
     end
     local result = false
     -- Remove the retired custom performance-calculation option from existing preferences.
@@ -197,10 +233,12 @@ local function checkSettings(tableTocheck)
             local cur = tableTocheck[k]
             if type(cur) == "number" then
                 local num = math.floor(cur + 0.00001)
-                if num < 1 or num > 8 or math.abs(cur - num) > 0.0001 then
+                if num < 0 or num > 8 or math.abs(cur - num) > 0.0001 then
                     sasl.logDebug("key: " .. k .. " missing or incorrect, setting value to default: " .. tostring(defn.dvalue))
                     tableTocheck[k] = defn.dvalue
                     result = true
+                else
+                    tableTocheck[k] = tostring(num)
                 end
             else
                 local normalized = normalizeSaveNumber(cur)
@@ -250,28 +288,111 @@ local function checkSettings(tableTocheck)
 end
 
 function P.writeSettings(currentSetting, suppressReload)
-    P.appSettings = currentSetting
-    if sasl.writeConfig(settingPath, settingFormat, currentSetting) == false then
-        sasl.logWarning("Unable to write settings to disk")
+    local candidate = copySettings(currentSetting)
+    local valid, err = P.validateHoppieSettings(candidate)
+    local function failed(message)
+        -- Some legacy callers edit appSettings in place. Restore the last accepted copy.
+        P.appSettings = copySettings(P.acceptedSettings or defaultSettings)
+        P.lastSaveError = message
+        sasl.logWarning(message)
+        return false, message
     end
+    if not valid then return failed(err) end
+    candidate = checkSettings(candidate)
+    local staging = settingPath .. ".tmp"
+    local ok, written = pcall(sasl.writeConfig, staging, settingFormat, candidate)
+    if not ok or written ~= true then
+        os.remove(staging)
+        return failed("Not applied: unable to write settings to disk")
+    end
+    local readOK, stored = pcall(sasl.readConfig, staging, settingFormat)
+    local matches = readOK and type(stored) == "table"
+    if matches then
+        local slot = stored[def.CONFIGSAVENUMBER]
+        if type(slot) == "number" and slot >= 0 and slot <= 8 and slot == math.floor(slot) then
+            stored[def.CONFIGSAVENUMBER] = tostring(slot)
+        end
+        for key, value in pairs(candidate) do
+            if stored[key] ~= value then matches = false; break end
+        end
+        for key, value in pairs(stored) do
+            if candidate[key] ~= value then matches = false; break end
+        end
+    end
+    if not matches then
+        os.remove(staging)
+        return failed("Not applied: unable to verify saved settings")
+    end
+    local replaced = os.rename(staging, settingPath)
+    if not replaced and sasl.getOS() == "Windows" then
+        -- Windows rename cannot replace an existing file. Keep the original until
+        -- the staged replacement succeeds, and restore it on replacement failure.
+        local previous = settingPath .. ".previous"
+        if os.rename(settingPath, previous) then
+            replaced = os.rename(staging, settingPath)
+            if replaced then
+                os.remove(previous)
+            elseif not os.rename(previous, settingPath) then
+                return failed("Not applied: restore settings from the .previous file before restarting")
+            end
+        end
+    end
+    if not replaced then
+        os.remove(staging)
+        return failed("Not applied: unable to replace settings file")
+    end
+    P.appSettings = candidate
+    P.acceptedSettings = copySettings(candidate)
+    P.lastSaveError, P.hoppieConfigError = nil, nil
     if suppressReload ~= true then
         P.newSettingsAvailable = true
     end
+    if P.onSaved then P.onSaved(candidate) end
+    return true, P.hoppieCredentialWarning(candidate)
 end
 
 function P.getSettings()
     P.newSettingsAvailable = false
-    local lSettings = nil
-    pcall(function()
-        lSettings = sasl.readConfig(settingPath, settingFormat)
+    local ok, lSettings = pcall(sasl.readConfig, settingPath, settingFormat)
+    if ok and lSettings == nil then
+        local exists, _, code = os.rename(settingPath, settingPath)
+        if exists or code ~= 2 then ok = false end
     end
-    )
+    if not ok or (lSettings ~= nil and type(lSettings) ~= "table") then
+        P.lastSaveError = "Settings read failed; keeping previous settings"
+        P.appSettings = copySettings(P.acceptedSettings or defaultSettings)
+        return P.appSettings, P.lastSaveError
+    end
+    local valid, err = P.validateHoppieSettings(lSettings or {})
+    if not valid then
+        P.hoppieConfigError, P.lastSaveError = err, err
+        if not P.acceptedSettings then
+            -- Keep persisted input available for explicit correction, never publish it.
+            -- In particular, do not erase a valid legacy key when the provider is invalid.
+            local preserved = checkSettings(copySettings(lSettings))
+            preserved[def.CONFIGHOPPIENETWORK] = lSettings[def.CONFIGHOPPIENETWORK]
+            preserved[def.CONFIGHOPPIESIID] = lSettings[def.CONFIGHOPPIESIID]
+            P.acceptedSettings = copySettings(preserved)
+        end
+        P.appSettings = copySettings(P.acceptedSettings)
+        return P.appSettings, err
+    end
+    lSettings = lSettings and copySettings(lSettings) or nil
+    if not P.acceptedSettings and lSettings then
+        -- Establish the original startup baseline before attempting any migration.
+        -- A failed repair must not turn saved OFF switches into default ON switches.
+        P.acceptedSettings = copySettings(defaultSettings)
+        for key, value in pairs(lSettings) do P.acceptedSettings[key] = value end
+    end
     local currentSetting, result = checkSettings(lSettings)
     if result == true then
-        P.writeSettings(currentSetting, true)
+        local saved, saveError = P.writeSettings(currentSetting, true)
+        if not saved then return P.appSettings, saveError end
     end
 
     P.appSettings = currentSetting
+    P.acceptedSettings = copySettings(currentSetting)
+    P.hoppieConfigError, P.lastSaveError = nil, nil
     return currentSetting
 end
 
@@ -294,5 +415,5 @@ end
 
 
 P.appSettings = P.getSettings()
-P.newSettingsAvailable = true
+P.newSettingsAvailable = P.lastSaveError == nil
 return settings
