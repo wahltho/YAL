@@ -54,6 +54,7 @@ local function fixture(initial, faults)
             if values and (values.SAVENUMBER == "1" or values.SAVENUMBER == "0") then
                 values.SAVENUMBER = tonumber(values.SAVENUMBER)
             end
+            if F.readback and p ~= path then return F.readback(values) end
             return values
         end,
         writeConfig = function(p, _, values)
@@ -138,6 +139,26 @@ local function fixture(initial, faults)
             end
         end
         error("missing UI control " .. key)
+    end
+    function F.edit(comp, key, value, method)
+        local hit = F.hit(comp, key)
+        comp:onMouseDown(hit.x + 1, hit.y + 1, 1)
+        if method == "paste" then
+            F.clipboard = value
+            assert(comp:onKeyDown(22, 86, false, true))
+        else
+            for _ = 1, #comp._editText do assert(comp:onKeyDown(8)) end
+            for i = 1, #value do assert(comp:onKeyDown(value:byte(i))) end
+        end
+        assert(comp._editText == value, "input must not be truncated or sanitized")
+        comp:draw()
+        comp:onKeyDown(13)
+    end
+    function F.private(...)
+        for _, secret in ipairs({ ... }) do
+            for _, line in ipairs(F.logs) do assert(not line:find(secret, 1, true), "credential logged") end
+            for _, draw in ipairs(F.draws) do assert(not draw[3]:find(secret, 1, true), "credential rendered") end
+        end
     end
     return F
 end
@@ -254,6 +275,106 @@ do
     assert(F.P.hoppie.si_logon.value == maximum and F.P.hoppie.logon.value == "")
     local ok, warning = F.save({ HOPPIESIID = "" })
     assert(ok and warning and F.P.hoppie.si_logon.value == "" and F.P.hoppie.config_seq.value > 0)
+end
+
+-- Both credential fields use the production typing/paste, persistence and publication paths.
+for _, network in ipairs({ "HOPPIE", "SAYINTENTIONS" }) do
+    local field = network == "HOPPIE" and "HOPPIEID" or "HOPPIESIID"
+    local other = network == "HOPPIE" and "HOPPIESIID" or "HOPPIEID"
+    local ref = network == "HOPPIE" and "logon" or "si_logon"
+    for _, length in ipairs({ 16, 17, 32, 256 }) do
+        for _, method in ipairs({ "type", "paste" }) do
+            local key = "Code_-" .. string.rep("7a", math.ceil((length - 6) / 2))
+            key = key:sub(1, length)
+            local F = fixture({ HOPPIENETWORK = network, [field] = "previous-key", [other] = "retained-key",
+                AUTOFUNCTIONS = 0, VOICEADVICEONLY = 0 })
+            F.init(); assert(F.P.readconfig())
+            if method == "paste" then F.status(1, network, "YAL", "READY") end
+            local comp = F.setup()
+            F.edit(comp, field, key, method)
+            assert(comp._saveMessage == "Settings saved" or comp._saveMessage:find("Saved.", 1, true))
+            assert(F.settings.appSettings[field] == key and F.files[F.path][field] == key)
+            assert(F.P.hoppie[ref].value == key and F.settings.appSettings[other] == "retained-key")
+            assert(F.settings.appSettings.AUTOFUNCTIONS == 0 and F.settings.appSettings.VOICEADVICEONLY == 0)
+            assert(F.P.readconfig() and F.settings.appSettings[field] == key)
+            F.init(); assert(F.P.readconfig() and F.P.hoppie[ref].value == key)
+            local migrated = fixture({ HOPPIENETWORK = network, [field] = key, [other] = "retained-key",
+                AUTOFUNCTIONS = 0 })
+            assert(not migrated.settings.lastSaveError and migrated.files[migrated.path][field] == key)
+            migrated.init(); assert(migrated.P.readconfig() and migrated.P.hoppie[ref].value == key)
+            assert(migrated.settings.appSettings[other] == "retained-key" and migrated.settings.appSettings.AUTOFUNCTIONS == 0)
+            F.private(key, "previous-key", "retained-key")
+            migrated.private(key, "retained-key")
+        end
+    end
+    -- Overflow and invalid input never damage the last accepted snapshot or mailbox.
+    for _, method in ipairs({ "type", "paste", "save" }) do
+        local F = fixture({ HOPPIENETWORK = network, [field] = "original-key", [other] = "inactive-key" })
+        F.init(); assert(F.P.readconfig())
+        F.settings.newSettingsAvailable = false
+        local writes, seq = #F.writes, F.P.hoppie.config_seq.value
+        local oversized = string.rep("x", 257)
+        if method == "save" then
+            local ok, err = F.save({ [field] = oversized })
+            assert(not ok and err:find("256", 1, true))
+        else
+            local comp = F.setup()
+            F.edit(comp, field, oversized, method)
+            assert(comp._saveMessage:find("Not applied", 1, true) and comp._saveMessage:find("256", 1, true))
+        end
+        assert(F.settings.appSettings[field] == "original-key" and F.files[F.path][field] == "original-key")
+        assert(F.settings.appSettings[other] == "inactive-key" and not F.settings.newSettingsAvailable)
+        assert(#F.writes == writes and F.P.hoppie.config_seq.value == seq and not F.files[F.path .. ".tmp"])
+        F.private(oversized, "original-key", "inactive-key")
+    end
+    local F = fixture({ HOPPIENETWORK = network, [field] = string.rep("y", 257), AUTOFUNCTIONS = 0 })
+    assert(F.settings.lastSaveError and #F.settings.appSettings[field] == 257 and #F.files[F.path][field] == 257)
+    F.init(); assert(not F.P.readconfig() and F.P.hoppie.config_seq.value == 0)
+    assert(F.save({ [field] = "corrected-key" }))
+    assert(F.P.hoppie[ref].value == "corrected-key" and F.settings.appSettings.AUTOFUNCTIONS == 0)
+    F.files[F.path][field] = string.rep("z", 257)
+    local _, err = F.settings.getSettings()
+    assert(err and F.settings.appSettings[field] == "corrected-key" and #F.files[F.path][field] == 257)
+    for _, invalid in ipairs({ " leading", "a b", "a\\b", "a'b", 'a"b', "a\0b", "a\nb", "a" .. string.char(200) }) do
+        assert(not F.save({ [field] = invalid }))
+        assert(F.settings.appSettings[field] == "corrected-key")
+    end
+    assert(F.save({ [field] = "Opaque_-!@#$%&123" }))
+    assert(F.P.hoppie[ref].value == "Opaque_-!@#$%&123", "publication preserves the full accepted credential")
+    local comp = F.setup()
+    for _, invalid in ipairs({ " pasted key ", "pasted\0key", "pasted\nkey", "pasted\\key" }) do
+        F.edit(comp, field, invalid, "paste")
+        assert(comp._saveMessage:find("Not applied", 1, true))
+        assert(F.settings.appSettings[field] == "Opaque_-!@#$%&123" and F.P.hoppie[ref].value == "Opaque_-!@#$%&123")
+    end
+    F.edit(comp, field, "", "type")
+    assert(F.settings.appSettings[field] == "" and F.files[F.path][field] == "" and F.P.hoppie[ref].value == "")
+    assert(comp._saveMessage:find("blocked", 1, true))
+end
+
+-- Strict save verification diagnoses field/type/length, never secret values or raw exceptions.
+for _, case in ipairs({
+    { detail = "HOPPIEID expected string(17 bytes), read string(16 bytes)", mutate = function(t) t.HOPPIEID = t.HOPPIEID:sub(1, 16); return t end },
+    { detail = "HOPPIEID expected string(17 bytes), read string(17 bytes)", mutate = function(t) t.HOPPIEID = string.rep("X", 17); return t end },
+    { detail = "HOPPIEID expected string(17 bytes), read number", mutate = function(t) t.HOPPIEID = 123456789; return t end },
+    { detail = "HOPPIESIID expected string(18 bytes), read nil", mutate = function(t) t.HOPPIESIID = nil; return t end },
+    { detail = "AUTOFUNCTIONS expected number, read string(1 bytes)", mutate = function(t) t.AUTOFUNCTIONS = tostring(t.AUTOFUNCTIONS); return t end },
+    { detail = "unrecognized setting differs", mutate = function(t) t["SECRET-UNKNOWN-KEY"] = "secret-value"; return t end },
+    { detail = "expected table, read string(12 bytes)", mutate = function() return "secret-value" end },
+    { detail = "read failed", mutate = function() error("SECRET-EXCEPTION-CONTENT") end },
+}) do
+    local F = fixture({ HOPPIEID = "original-key", HOPPIESIID = "retained-key" })
+    F.init(); assert(F.P.readconfig())
+    F.settings.newSettingsAvailable = false
+    local writes = #F.writes
+    F.readback = case.mutate
+    local ok, err = F.save({ HOPPIEID = "synthetic-key-123", HOPPIESIID = "synthetic-si-12345" })
+    assert(not ok and err:find("unable to verify saved settings", 1, true) and err:find(case.detail, 1, true), case.detail)
+    assert(F.settings.appSettings.HOPPIEID == "original-key" and F.files[F.path].HOPPIEID == "original-key")
+    assert(F.settings.appSettings.HOPPIESIID == "retained-key" and not F.settings.newSettingsAvailable)
+    assert(#F.writes == writes and not F.files[F.path .. ".tmp"])
+    F.private("original-key", "retained-key", "synthetic-key-123", "synthetic-si-12345", "secret-value",
+        "SECRET-UNKNOWN-KEY", "SECRET-EXCEPTION-CONTENT", "123456789")
 end
 
 -- Capability is optional, type-checked and rediscovered, not a communication-ready flag.

@@ -4467,7 +4467,7 @@ function P.publishHoppieConfiguration(values)
     local valid = settings.validateHoppieSettings(values)
     if not valid then return false end
     local network = values[def.CONFIGHOPPIENETWORK] or "HOPPIE"
-    local logon = network == "HOPPIE" and tostring(values[def.CONFIGHOPPIEID] or ""):gsub("%s+", "") or ""
+    local logon = network == "HOPPIE" and (values[def.CONFIGHOPPIEID] or "") or ""
     local si = values[def.CONFIGHOPPIESIID] or ""
     if get(refs.config_seq) > 0 and P.publishedHoppieConfig
         and P.publishedHoppieConfig.network == network and P.publishedHoppieConfig.logon == logon

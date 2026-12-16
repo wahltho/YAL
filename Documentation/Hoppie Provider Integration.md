@@ -4,6 +4,47 @@ Source implementation: beta 4.9b1, 2026-12-14. No Helper installation or
 SayIntentions activation is assumed. The installed local/remote Hoppie settings
 are not changed by this source work.
 
+Credential follow-up: 2026-12-16, unreleased source change after 4.9b1.
+
+## Credential Length And Save Verification
+
+Both masked credential fields accept empty input or up to 256 printable ASCII
+bytes, excluding whitespace, backslash and both quote characters. One shared
+limit covers the setting definitions and setup controls. Typing and clipboard
+input are validated in full, never silently filtered or truncated. Entering
+257 bytes is explicitly rejected without changing accepted memory, preferences
+or the published configuration. Accepted Hoppie codes are published unchanged.
+
+The same validation runs before settings repair and persistence. Valid older
+settings migrate without losing either provider's credential. Invalid persisted
+input is retained for explicit correction, not replaced with an empty default;
+publication remains blocked until correction. No Helper is required to save
+Hoppie settings or use unrelated YAL features.
+
+Staged-file verification remains a strict comparison of the complete settings,
+including both credentials. A mismatch now identifies a known setting name and
+the expected/read types and string byte lengths. Raw values, unknown setting
+names and exception payloads are not logged. Equal lengths do not establish
+equality. Only the existing save-slot numeric/string normalization is allowed.
+
+The reported `unable to verify saved settings` is a separate investigation:
+credential length alone did not reproduce it in the offline fixture. The new
+diagnostic does not establish its cause or prove that extending the length
+resolves it. An invalid-code server response also does not prove which value
+the customer's installation transmitted.
+
+`tools/probe_hoppie_sasl_roundtrip.lua` is an explicit host-only probe using
+the production settings module and actual SASL `info` read/write functions.
+It uses uniquely named temporary files and synthetic credentials only, never
+live preferences, Helper configuration or network requests. Run it with
+`dofile("/absolute/checkout/tools/probe_hoppie_sasl_roundtrip.lua")` from a
+SASL Lua context. It covers both providers, empty/16/17/32/256-byte mixed and
+numeric-only strings, restart reads and 257-byte rejection, then removes its
+temporary files. It is not automatically loaded or included in release ZIPs.
+Without SASL it reports SKIP, not PASS. Native SASL execution remains pending:
+standalone native loading is not a valid replacement for the X-Plane host and
+was unsuccessful. No simulator action was performed for this source change.
+
 ## Ownership And Lifecycle
 
 The existing settings/setup/yal paths own `HOPPIENETWORK` (default `HOPPIE`),
@@ -65,7 +106,13 @@ and the complete settings/setup modules using credential-free SDK/file mocks:
 - Write/throw/readback/replace/read/repair failure and Windows rollback.
 - Initial repair failure preserves saved OFF switches and the original key;
   an invalid stored provider cannot erase the stored Hoppie key on correction.
-- Strict provider/SI validation, maximum key, unmodified pasted input, masking.
+- Strict provider/credential validation; 16/17/32/256 bytes through both real UI
+  event paths, settings save/reload/migration and exact DataRef publication.
+- 257-byte typing/paste/save rejection; invalid persisted input on startup and
+  later reload; explicit correction, active-key clear and credential masking.
+- Safe readback diagnostics for missing, truncated, changed-same-length and
+  wrong-type fields, extra unknown fields, non-table reads and exceptions;
+  failed writes do not adopt, publish or replace the accepted configuration.
 - Missing/old/v1/unknown/disabled Helper, wrong types, delayed rediscovery,
   Helper-owned ref non-ownership, PREFS override status.
 - Auto/readback and Voice Advice modes; distinct same-text events before
@@ -78,7 +125,7 @@ No build, deployment, preference activation, simulator reload or live traffic
 is part of this verification. Real Helper pin/restart/invalidation behavior is
 owned and tested in the Helper project, not reimplemented in YAL fixtures.
 
-Final source verification: 38 Lua test invocations passed (36 scripts plus both
+Final source verification (2026-12-16): 38 Lua test invocations passed (36 scripts plus both
 Auto-Unicom review-boundary modes). Modified Lua syntax and diff checks passed.
 The SASL limits guard passed with the already-known warnings in unchanged
 procedure/taxi code. No Helper API extension was needed for this YAL scope.

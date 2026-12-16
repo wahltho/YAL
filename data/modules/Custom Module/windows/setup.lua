@@ -158,9 +158,9 @@ addCheckbox('BPBINTEGRATION','BPBINTEGRATION')
 addCheckbox('YANSHINTEGRATION','YANSHINTEGRATION')
 addCheckbox('AUTOFUELING','AUTOFUELING')
 items[#items + 1] = { type = "network", key = def.CONFIGHOPPIENETWORK, label = "Transport provider" }
-addText('HOPPIEID','HOPPIEID',0,16)
+addText('HOPPIEID',def.CONFIGHOPPIEID,0,settings.HOPPIE_CREDENTIAL_MAX_LENGTH)
 items[#items].secret = true
-addText('SI pilot API key', def.CONFIGHOPPIESIID, 0, 256)
+addText('SI pilot API key', def.CONFIGHOPPIESIID, 0, settings.HOPPIE_CREDENTIAL_MAX_LENGTH)
 items[#items].secret = true
 items[#items + 1] = { type = "note", label = "SI: pilot API key, not Hoppie/developer key" }
 for _, field in ipairs({ "available", "active", "source", "state", "warning" }) do
@@ -719,7 +719,7 @@ function M.newComponent(_)
                     self:saveValue(self._focus.key, txt)
                 end
             else
-                self._saveMessage = "Not applied: input length is invalid"
+                self._saveMessage = "Not applied: input must contain " .. minL .. " to " .. maxL .. " characters"
             end
             self._focus = nil
             self._editText = nil
@@ -733,7 +733,7 @@ function M.newComponent(_)
             local clip = getClipboardText()
             if clip then
                 local maxL = self._focus.maxLen or 16
-                self._editText = self._focus.key == def.CONFIGHOPPIESIID and tostring(clip) or filterTextInput(clip, maxL)
+                self._editText = self._focus.secret and tostring(clip) or filterTextInput(clip, maxL)
             end
             return true
         elseif kind == "number" and char and char >= 48 and char <= 57 then
@@ -744,7 +744,7 @@ function M.newComponent(_)
             end
             return true
         elseif kind == "text" and char then
-            if self._focus.key == def.CONFIGHOPPIESIID and char >= 32 and char <= 255 then
+            if self._focus.secret and char >= 32 and char <= 255 then
                 -- Validate the complete input on save; never silently alter a pilot key.
                 self._editText = (self._editText or "") .. string.char(char)
                 return true

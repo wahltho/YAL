@@ -1,5 +1,6 @@
 local P = {}
 settings = P -- package name
+P.HOPPIE_CREDENTIAL_MAX_LENGTH = 256
 
 local def = require("definitions")
 
@@ -18,9 +19,9 @@ local settingsDefinition = {
     [def.CONFIGVOICEADVICEMAXREPEATS] = { dvalue = 0 , type = "number", min = 0, max = 99 },
     [def.CONFIGTRIMADVICEPOPUP] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGAUTOFUELING] = { dvalue = 0 , type = "number", min = 0, max = 1 },
-    [def.CONFIGHOPPIEID] = { dvalue = "" , type = "string", minLen = 0, maxLen = 16 },
+    [def.CONFIGHOPPIEID] = { dvalue = "" , type = "string", minLen = 0, maxLen = P.HOPPIE_CREDENTIAL_MAX_LENGTH },
     [def.CONFIGHOPPIENETWORK] = { dvalue = "HOPPIE", type = "string" },
-    [def.CONFIGHOPPIESIID] = { dvalue = "", type = "string", minLen = 0, maxLen = 256 },
+    [def.CONFIGHOPPIESIID] = { dvalue = "", type = "string", minLen = 0, maxLen = P.HOPPIE_CREDENTIAL_MAX_LENGTH },
     [def.CONFIGBPBINTEGRATION] = { dvalue = 0 , type = "number", min = 0, max = 1 },
     [def.CONFIGYANSHINTEGRATION] = { dvalue = 0 , type = "number", min = 0, max = 1 },
 
@@ -192,19 +193,47 @@ function P.validateHoppieSettings(values)
     if network ~= nil and network ~= "HOPPIE" and network ~= "SAYINTENTIONS" then
         return false, "Not applied: invalid transport provider"
     end
-    local key = values[def.CONFIGHOPPIESIID]
-    if key ~= nil then
-        if type(key) ~= "string" or #key > 256 then
-            return false, "Not applied: SI pilot API key must be at most 256 ASCII characters"
-        end
-        for i = 1, #key do
-            local byte = key:byte(i)
-            if byte < 33 or byte > 126 or byte == 34 or byte == 39 or byte == 92 then
-                return false, "Not applied: SI key contains whitespace or unsupported characters"
+    for _, name in ipairs({ def.CONFIGHOPPIEID, def.CONFIGHOPPIESIID }) do
+        local key = values[name]
+        local label = name == def.CONFIGHOPPIEID and "Hoppie code" or "SI pilot API key"
+        if key ~= nil then
+            if type(key) ~= "string" or #key > P.HOPPIE_CREDENTIAL_MAX_LENGTH then
+                return false, "Not applied: " .. label .. " must be at most 256 ASCII characters"
+            end
+            for i = 1, #key do
+                local byte = key:byte(i)
+                if byte < 33 or byte > 126 or byte == 34 or byte == 39 or byte == 92 then
+                    return false, "Not applied: " .. label .. " contains whitespace or unsupported characters"
+                end
             end
         end
     end
     return true
+end
+
+local function settingValueShape(value)
+    return type(value) .. (type(value) == "string" and ("(" .. #value .. " bytes)") or "")
+end
+
+local function settingsReadbackError(candidate, readOK, stored)
+    local detail
+    if not readOK then
+        detail = "read failed"
+    elseif type(stored) ~= "table" then
+        detail = "expected table, read " .. settingValueShape(stored)
+    else
+        local keys = {}
+        for key in pairs(settingsDefinition) do keys[#keys + 1] = key end
+        table.sort(keys)
+        for _, key in ipairs(keys) do
+            if candidate[key] ~= stored[key] then
+                detail = key .. " expected " .. settingValueShape(candidate[key]) .. ", read " .. settingValueShape(stored[key])
+                break
+            end
+        end
+        if not detail then detail = "unrecognized setting differs" end
+    end
+    return "Not applied: unable to verify saved settings (" .. detail .. ")"
 end
 
 function P.hoppieCredentialWarning(values)
@@ -321,7 +350,7 @@ function P.writeSettings(currentSetting, suppressReload)
     end
     if not matches then
         os.remove(staging)
-        return failed("Not applied: unable to verify saved settings")
+        return failed(settingsReadbackError(candidate, readOK, stored))
     end
     local replaced = os.rename(staging, settingPath)
     if not replaced and sasl.getOS() == "Windows" then
@@ -371,6 +400,7 @@ function P.getSettings()
             -- In particular, do not erase a valid legacy key when the provider is invalid.
             local preserved = checkSettings(copySettings(lSettings))
             preserved[def.CONFIGHOPPIENETWORK] = lSettings[def.CONFIGHOPPIENETWORK]
+            preserved[def.CONFIGHOPPIEID] = lSettings[def.CONFIGHOPPIEID]
             preserved[def.CONFIGHOPPIESIID] = lSettings[def.CONFIGHOPPIESIID]
             P.acceptedSettings = copySettings(preserved)
         end
