@@ -81,7 +81,7 @@ _SFCACHE = {}
 --- @return function
 --- @see reference
 --- : https://1-sim.com/files/SASL3Manual.pdf#openFile
-function openFile(fileName, reload)
+function openFile(fileName, reload, failOnError)
     local name = extractFileName(fileName)
 
     for _, v in ipairs(private.searchPath) do
@@ -104,6 +104,7 @@ function openFile(fileName, reload)
                 return f
             else
                 logError(errorMsg)
+                if failOnError then return nil, nil, true end
             end
         end
 
@@ -117,6 +118,7 @@ function openFile(fileName, reload)
                 return f, subdir
             else
                 logError(errorMsg)
+                if failOnError then return nil, nil, true end
             end
         end
     end

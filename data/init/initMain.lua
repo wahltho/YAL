@@ -198,6 +198,15 @@ function registerComponent(name, constructor)
     return loadComponent(name, constructor, false)
 end
 
+local function openScriptFile(name, reload, failOnError)
+    local f, subdir = openFile(name, reload, failOnError)
+    return f, subdir, name
+end
+
+local function openProjectScript(name, reload, failOnError)
+    return openScriptFile(name, reload, failOnError)
+end
+
 --- Loads component from file or predefined function and creates constructor.
 --- @param name string
 --- @param source string | function
@@ -209,16 +218,15 @@ function loadComponent(name, source, isRoot)
     if type(source) == "function" then
         f = source
     else
-        fileName = source
         if not isRoot then
             logInfo("loading", name)
         end
 
-        if not fileName then
-            fileName = name..".lua"
+        if source then
+            f, subdir, fileName = openScriptFile(source, false, isRoot)
+        else
+            f, subdir, fileName = openProjectScript(name..".lua", false, isRoot)
         end
-
-        f, subdir = openFile(fileName)
         if not f then
             logError("can't load component", name)
             return nil
@@ -291,7 +299,7 @@ function include(component, name)
     logInfo("including", name)
     name = appendDefaultFileExtension(name)
 
-    local f, subdir = openFile(name)
+    local f, subdir = openProjectScript(name, false)
     if not f then
         logError("Can't include script "..name)
     else
@@ -330,14 +338,13 @@ local function requestScript(name, mode)
             return _SLOADED[name]
         end
     end
-    local oName = name
     local reload = mode == loadMode.reload
-    local f, subdir = openFile(name, reload)
+    local f, subdir = openProjectScript(name, reload)
     if not f then
-        logError("Can't request script "..oName)
+        logError("Can't request script "..name)
         return nil
     else
-        _SLOADED[oName] = _SGUARD
+        _SLOADED[name] = _SGUARD
         if subdir then
             addSearchPath(subdir)
         end
@@ -346,13 +353,13 @@ local function requestScript(name, mode)
             popSearchPath(subdir)
         end
         if r then
-            _SLOADED[oName] = r
+            _SLOADED[name] = r
         end
-        if _SLOADED[oName] == _SGUARD then
-            _SLOADED[oName] = true
+        if _SLOADED[name] == _SGUARD then
+            _SLOADED[name] = true
             return true
         end
-        return _SLOADED[oName]
+        return _SLOADED[name]
     end
 end
 
@@ -1159,9 +1166,10 @@ function loadModule(fileName, panelWidth, panelHeight, popupWidth, popupHeight)
     avionicsDevices = private.createComponent("avionicsDevices")
     private.loadState()
 
-    local c = loadComponent("module", fileName, isRoot)
+    local c = loadComponent("module", fileName, true)
     if not c then
         logError("Error loading main component", fileName)
+        return nil
     end
     panel = c({ position = { 0, 0, panelWidth, panelHeight } })
     popups._P = panel
