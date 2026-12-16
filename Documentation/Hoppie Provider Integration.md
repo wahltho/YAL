@@ -4,7 +4,7 @@ Source implementation: beta 4.9b1, 2026-12-14. No Helper installation or
 SayIntentions activation is assumed. The installed local/remote Hoppie settings
 are not changed by this source work.
 
-Credential follow-up: 2026-12-16, unreleased source change after 4.9b1.
+Credential follow-up: 2026-12-16, included in beta 4.9b2.
 
 ## Credential Length And Save Verification
 

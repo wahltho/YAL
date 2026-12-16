@@ -1,5 +1,5 @@
 # Yet Another Linda (YAL)
-**Version 4.9b1** (beta; latest stable: 4.8)
+**Version 4.9b2** (beta; latest stable: 4.8)
 
 *(C) WAHLTHO 2023-2026*
 
@@ -57,6 +57,13 @@ YAL automates or advises normal cockpit flows for the Zibo 737 and provides addi
 - Taxi map, taxi routing, taxi guidance and experimental auto taxiing
 - Weather, METAR and runway/RVR related assistance
 - Optional update checks for YAL and Zibo
+
+## Changes in 4.9b2
+- Hoppie logon codes now support up to 256 characters throughout typing, pasting, saving, loading and Helper configuration publication.
+- Overlong or invalid credentials are explicitly rejected without silently truncating them or clearing the previous setting.
+- Failed settings readback verification now reports the affected setting and its types/lengths without exposing credentials. The separate reported save warning is not presumed fixed by the length change.
+- Existing Hoppie/SayIntentions settings, upstream Zibo and operation without Helper remain supported. Native SASL remains at 3.23.3.
+- Updated the included PDF manual.
 
 ## Changes in 4.9b1
 - Added optional Hoppie/SayIntentions provider settings with separate masked credentials and visible Helper status. SayIntentions requires a compatible YAL Hoppie Helper configuration API v1; Hoppie remains the default.
