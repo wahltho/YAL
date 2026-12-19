@@ -1910,8 +1910,6 @@ function P.YalinitGlobal()
     P.lastQnhHpaArr = nil
     P.lastQnhSourceDep = nil
     P.lastQnhSourceArr = nil
-    P.lastQnhSourceKeyDep = nil
-    P.lastQnhSourceKeyArr = nil
 
 
     --------------------------------------------------------------------------------------------------------------
@@ -2881,7 +2879,7 @@ function P.bindExternalDatarefs(silentMissing)
     P.barostdfo = GP("laminar/B738/EFIS/baro_set_std_copilot")
     P.baroinhpafo = GP("laminar/B738/EFIS_control/fo/baro_in_hpa")
     P.syncpilot = GP("laminar/B738/effects/sync_pilot")
-    P.baroregionpas = GP("sim/weather/region/qnh_pas")
+    P.baroaircraftpas = GPF("sim/weather/aircraft/qnh_pas")
 
     P.frameice = GP("sim/flightmodel/failures/frm_ice")
     P.frameice2 = GP("sim/flightmodel/failures/frm_ice2")
@@ -5746,11 +5744,7 @@ sasl.registerCommandHandler(my_command_toggletrimpopup, 0, P.toggletrimpopup_)
 --------------------------------------------------------------------------------------------------------------
 local QNH_HYSTERESIS_HPA = 0.3
 
-local function stabilize_qnh_hpa(raw_hpa, last_hpa)
-    local raw = tonumber(raw_hpa)
-    if not raw then
-        return last_hpa
-    end
+local function stabilize_qnh_hpa(raw, last_hpa)
     local rounded = helpers.roundnumber(raw, 0)
     if last_hpa == nil then
         return rounded
@@ -5767,104 +5761,45 @@ local function stabilize_qnh_hpa(raw_hpa, last_hpa)
     return last_hpa
 end
 
-local function get_metar_qnh_hpa_for_icao(metar, icao)
-    if not (helpers.isvalidicao(icao) and metar and metar.metarfound and metar.icaocode) then
-        return nil
-    end
-    if string.upper(tostring(metar.icaocode or "")) ~= icao then
-        return nil
-    end
-    if not (metar.decodedmetar and metar.decodedmetar.pressure and metar.decodedmetar.pressure.qnh_hpa) then
-        return nil
-    end
-    return tonumber(metar.decodedmetar.pressure.qnh_hpa)
-end
-
 function P.getlocalqnh(deparr, readOnly)
     readOnly = readOnly or P.speechProbeActive
 
-    local region_pas = get(P.baroregionpas)
-    local localqnhraw = region_pas and (region_pas / 100) or nil
-
-    local metar_altim_in_hpa_val = nil
-    local qnh_source = "region"
-    local qnh_source_key = "region"
-
-    if (deparr == def.DEPARTURE) then
-        local depIcaoNow = string.upper(helpers.cleanstring(get(P.depicao) or ""))
-        local nearestIcao = helpers.extractprimaryicao(get(P.nearesticao) or "")
-        local preferNearest = (P.flightstate == def.FLIGHTSTATEPREFLIGHT)
-            and helpers.isvalidicao(nearestIcao)
-            and nearestIcao ~= depIcaoNow
-        local nearestQnh = get_metar_qnh_hpa_for_icao(P.nearmetar, nearestIcao)
-        local depQnh = get_metar_qnh_hpa_for_icao(P.depmetar, depIcaoNow)
-
-        if preferNearest and nearestQnh ~= nil then
-            metar_altim_in_hpa_val = nearestQnh
-            qnh_source = "nearestmetar"
-            qnh_source_key = qnh_source .. ":" .. nearestIcao
-        elseif (not preferNearest) and depQnh ~= nil then
-            metar_altim_in_hpa_val = depQnh
-            qnh_source = "depmetar"
-            qnh_source_key = qnh_source .. ":" .. depIcaoNow
-        elseif nearestQnh ~= nil then
-            metar_altim_in_hpa_val = nearestQnh
-            qnh_source = "nearestmetar"
-            qnh_source_key = qnh_source .. ":" .. nearestIcao
-        end
-    elseif (deparr == def.ARRIVAL) then
-        if P.desmetar.metarfound and P.desmetar.decodedmetar and P.desmetar.decodedmetar.pressure and P.desmetar.decodedmetar.pressure.qnh_hpa then
-            metar_altim_in_hpa_val = tonumber(P.desmetar.decodedmetar.pressure.qnh_hpa)
-            qnh_source = "desmetar"
-            qnh_source_key = qnh_source .. ":" .. tostring(P.desmetar.icaocode or "")
-        end
-    end
-
-    if metar_altim_in_hpa_val ~= nil then
-        localqnhraw = metar_altim_in_hpa_val
-    end
-
-    local localqnhpas = nil
-    if readOnly and deparr == def.DEPARTURE then
-        localqnhpas = stabilize_qnh_hpa(localqnhraw,
-            P.lastQnhSourceKeyDep == qnh_source_key and P.lastQnhHpaDep or nil)
-    elseif readOnly and deparr == def.ARRIVAL then
-        localqnhpas = stabilize_qnh_hpa(localqnhraw,
-            P.lastQnhSourceKeyArr == qnh_source_key and P.lastQnhHpaArr or nil)
-    elseif (deparr == def.DEPARTURE) then
-        if P.lastQnhSourceKeyDep ~= qnh_source_key then
+    -- The altimeter must match the simulated atmosphere, not a reported METAR.
+    local aircraft_pas = P.baroaircraftpas and isProperty(P.baroaircraftpas)
+        and tonumber(get(P.baroaircraftpas)) or nil
+    if not aircraft_pas or aircraft_pas ~= aircraft_pas or aircraft_pas < 80000 or aircraft_pas > 110000 then
+        if not readOnly then
             P.lastQnhHpaDep = nil
-            P.lastQnhSourceKeyDep = qnh_source_key
-        end
-        P.lastQnhHpaDep = stabilize_qnh_hpa(localqnhraw, P.lastQnhHpaDep)
-        localqnhpas = P.lastQnhHpaDep
-    elseif (deparr == def.ARRIVAL) then
-        if P.lastQnhSourceKeyArr ~= qnh_source_key then
             P.lastQnhHpaArr = nil
-            P.lastQnhSourceKeyArr = qnh_source_key
         end
-        P.lastQnhHpaArr = stabilize_qnh_hpa(localqnhraw, P.lastQnhHpaArr)
-        localqnhpas = P.lastQnhHpaArr
+        return nil, nil
+    end
+
+    local localqnhraw = aircraft_pas / 100
+    local localqnhpas = nil
+    if deparr == def.DEPARTURE then
+        localqnhpas = stabilize_qnh_hpa(localqnhraw, P.lastQnhHpaDep)
+        if not readOnly then
+            P.lastQnhHpaDep = localqnhpas
+            if not P.lastQnhSourceDep then
+                P.lastQnhSourceDep = "aircraft"
+                helpers.logInfoTS("QNH source DEP: sim/weather/aircraft/qnh_pas")
+            end
+        end
+    elseif deparr == def.ARRIVAL then
+        localqnhpas = stabilize_qnh_hpa(localqnhraw, P.lastQnhHpaArr)
+        if not readOnly then
+            P.lastQnhHpaArr = localqnhpas
+            if not P.lastQnhSourceArr then
+                P.lastQnhSourceArr = "aircraft"
+                helpers.logInfoTS("QNH source ARR: sim/weather/aircraft/qnh_pas")
+            end
+        end
     else
-        localqnhpas = helpers.roundnumber(localqnhraw or 0, 0)
+        localqnhpas = helpers.roundnumber(localqnhraw, 0)
     end
 
-    local localqnhinch = localqnhpas and helpers.convertpressure(localqnhpas) or nil
-
-    if not readOnly and deparr == def.DEPARTURE then
-        if P.lastQnhSourceDep ~= qnh_source_key then
-            P.lastQnhSourceDep = qnh_source_key
-            local sourceIcao = string.match(qnh_source_key, ":(.+)$")
-            helpers.logInfoTS("QNH source DEP: " .. tostring(qnh_source) .. (sourceIcao and (" " .. sourceIcao) or ""))
-        end
-    elseif not readOnly and deparr == def.ARRIVAL then
-        if P.lastQnhSourceArr ~= qnh_source_key then
-            P.lastQnhSourceArr = qnh_source_key
-            local sourceIcao = string.match(qnh_source_key, ":(.+)$")
-            helpers.logInfoTS("QNH source ARR: " .. tostring(qnh_source) .. (sourceIcao and (" " .. sourceIcao) or ""))
-        end
-    end
-
+    local localqnhinch = helpers.convertpressure(localqnhpas)
     if not readOnly then sasl.logDebug("GETLOCALQNH: INCH " .. tostring(localqnhinch) .. " PAS " .. tostring(localqnhpas)) end
 
     return localqnhinch, localqnhpas
@@ -10680,16 +10615,15 @@ function P.inflightrestoreactions()
 
     P.readconfig()
 
-    if ((P.configvalues[def.CONFIGAUTOBARO] == def.ON) and (P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON)) then
-        if ((get(P.altitude) > get(P.fmctransalt)) and not P.isbarostandardset()) then
-            P.setbarostandard()
-        end
-
+    if ((P.configvalues[def.CONFIGAUTOBARO] == def.ON) and (P.configvalues[def.CONFIGAUTOFUNCTIONS] == def.ON)
+        and (P.configvalues[def.CONFIGVOICEADVICEONLY] ~= def.ON)) then
         if (get(P.altitude) < get(P.fmctranslvl)) then
             local baroinchtmp, baropastemp = P.getlocalqnh(def.ARRIVAL)
-            if not P.isbarolocalqnhset(baropastemp) then
+            if baropastemp and not P.isbarolocalqnhset(baropastemp) then
                 P.setbarolocalinhg(baroinchtmp)
             end
+        elseif ((get(P.altitude) > get(P.fmctransalt)) and not P.isbarostandardset()) then
+            P.setbarostandard()
         end
     end
 
@@ -11349,7 +11283,7 @@ function P.runOneCoreOngoingTask()
             if ((P.configvalues[def.CONFIGAUTOBARO] == def.ON) and (get(P.groundspeed) < 45)) then
                 local baroinchtmp, baropastmp = P.getlocalqnh(def.DEPARTURE)
                 local current_hpa, raw_baropilot, baro_source = P.getcaptainbarohpa()
-                if not P.isbarolocalqnhset(baropastmp) then
+                if baropastmp and not P.isbarolocalqnhset(baropastmp) then
                     local qnh_diff = (current_hpa and baropastmp) and (current_hpa - baropastmp) or nil
                     local fo_current_hpa, fo_raw_baro, fo_baro_source = P.getfobarohpa()
                     local fo_qnh_diff = (fo_current_hpa and baropastmp) and (fo_current_hpa - baropastmp) or nil

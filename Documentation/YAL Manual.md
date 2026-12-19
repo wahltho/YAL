@@ -306,7 +306,7 @@ Not every approach has a tunable frequency or channel. For RNAV approaches, YAL 
 YAL announces and sets approach courses according to the selected approach and runway. It correctly distinguishes between magnetic and true-course cases where required and supports non-ILS approach families such as LOC, LDA, IGS, GLS, LPV and RNAV.
 
 ### Weather / METAR Handling
-YAL uses METAR data for weather-related advice such as QNH, visibility and runway-related RVR where available. Departure and nearest-airport METAR refreshes are limited to preflight. Destination METAR remains available for descent and arrival logic.
+YAL uses METAR data for weather reports, visibility and runway-related RVR where available. Weather callouts identify the reported QNH and, for the nearest airport, also the simulated QNH if it differs or no pressure is reported. For altimeter setting and local QNH advice, YAL uses only the QNH actually simulated at the aircraft. If simulated QNH is unavailable, no local pressure setting or advice is issued. Departure and nearest-airport METAR refreshes are limited to preflight. Destination METAR remains available for descent and arrival weather logic.
 
 ### Update Check
 If enabled, YAL checks at startup whether newer YAL or Zibo versions are available and shows an update popup if appropriate. Stable builds use the stable YAL feed by default; the `Show beta updates` setting switches YAL to the prerelease feed used for beta/RC builds.

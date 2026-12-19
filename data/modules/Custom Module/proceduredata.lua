@@ -1800,6 +1800,13 @@ M.isDescendingThroughTransition = function(loop, transitionLevel, altitude, vert
 end
 function M.fillProcedureTable()
     local P = yal 
+    local function arrivalQnhMessage(prefix)
+        local inches, hpa = P.getlocalqnh(def.ARRIVAL)
+        if not hpa or not inches then return nil end
+        local useHpa = get(P.baroinhpa) == def.ON
+        local formatted = helpers.formatQnhValue(useHpa and hpa or inches, useHpa)
+        return formatted and (prefix .. helpers.addspaces(formatted)) or nil
+    end
     P.proceduretable = {
         [def.COLDANDDARKPROCEDURE] = { 
             number = 1, 
@@ -4832,22 +4839,21 @@ function M.fillProcedureTable()
                         return P.isbarolocalqnhset(baropastmp)
                     end,
                     branch = function(loop)
-                        if loop.descentTransitionAccepted then return false end
-                        return 'wait_for_transition'
+                        if not loop.descentTransitionAccepted or (P.configvalues[def.CONFIGAUTOBARO] == def.ON
+                            and not P.getlocalqnh(def.ARRIVAL, true)) then
+                            return 'wait_for_transition'
+                        end
+                        return false
                     end,
                     advicePending = function(loop)
                         local tl = get(P.fmctranslvl)
                         if not loop.descentTransitionAccepted or not tl or tl <= 0 or tl > 25000
                             or P.configvalues[def.CONFIGAUTOBARO] ~= def.ON then return false end
                         local _, qnh = P.getlocalqnh(def.ARRIVAL)
-                        return not P.isbarolocalqnhset(qnh)
+                        return qnh ~= nil and not P.isbarolocalqnhset(qnh)
                     end,
                     advice = function()
-                        local baroinchtmp, baropastmp = P.getlocalqnh(def.ARRIVAL)
-                        if get(P.baroinhpa) == def.ON then
-                            return "Set Q N H " .. helpers.addspaces(helpers.formatQnhValue(baropastmp, true))
-                        end
-                        return "Set Q N H " .. helpers.addspaces(helpers.formatQnhValue(baroinchtmp, false))
+                        return arrivalQnhMessage("Set Q N H ")
                     end,
                     action = function()
                         local baroinchtmp, _ = P.getlocalqnh(def.ARRIVAL)
@@ -4855,11 +4861,7 @@ function M.fillProcedureTable()
                     end,
                     confirm = function()
                         if P.configvalues[def.CONFIGAUTOBARO] ~= def.ON then return nil end
-                        local baroinchtmp, baropastmp = P.getlocalqnh(def.ARRIVAL)
-                        if get(P.baroinhpa) == def.ON then
-                            return "Q N H checked and " .. helpers.addspaces(helpers.formatQnhValue(baropastmp, true))
-                        end
-                        return "Q N H checked and " .. helpers.addspaces(helpers.formatQnhValue(baroinchtmp, false))
+                        return arrivalQnhMessage("Q N H checked and ")
                     end,
                     nextStep = nil
                 },
@@ -4873,16 +4875,15 @@ function M.fillProcedureTable()
                         local _, baropastmp = P.getlocalqnh(def.ARRIVAL)
                         return P.isbarolocalqnhset(baropastmp)
                     end,
+                    branch = function()
+                        if not P.getlocalqnh(def.ARRIVAL, true) then return 'set_qnh_local' end
+                        return false
+                    end,
                     advice = function()
                         local tl = get(P.fmctranslvl)
                         if (tl == nil) or (tl <= 0) or (tl > 25000) then return false end 
                         if (get(P.altitude) >= (tl - 100)) then return false end
-                        local baroinchtmp, baropastmp = P.getlocalqnh(def.ARRIVAL)
-                        if (get(P.baroinhpa) == def.ON) then
-                            return "Set Q N H " .. helpers.addspaces(helpers.formatQnhValue(baropastmp, true))
-                        else
-                            return "Set Q N H " .. helpers.addspaces(helpers.formatQnhValue(baroinchtmp, false))
-                        end
+                        return arrivalQnhMessage("Set Q N H ")
                     end,
                     action = function()
                         local tl = get(P.fmctranslvl)
@@ -4892,12 +4893,7 @@ function M.fillProcedureTable()
                         P.setbarolocalinhg(baroinchtmp)
                     end,
                     confirm = function()
-                        local baroinchtmp, baropastmp = P.getlocalqnh(def.ARRIVAL)
-                        if (get(P.baroinhpa) == def.ON) then
-                            return "Q N H checked and " .. helpers.addspaces(helpers.formatQnhValue(baropastmp, true))
-                        else
-                            return "Q N H checked and " .. helpers.addspaces(helpers.formatQnhValue(baroinchtmp, false))
-                        end
+                        return arrivalQnhMessage("Q N H checked and ")
                     end,
                     nextStep = nil
                 }

@@ -3503,22 +3503,24 @@ function P.formatMetarSpeechSummary(metar, runwayName)
         end
     end
 
-    if metar_data.pressure and metar_data.pressure.qnh_hpa then
-        local qnhHpa = tonumber(metar_data.pressure.qnh_hpa)
-        if qnhHpa then
-            local qnhText = nil
-            local useHpa = false
-            if yal and yal.baroinhpa then
-                useHpa = (get(yal.baroinhpa) == def.ON)
-            end
-            if useHpa then
-                qnhText = P.formatQnhValue(qnhHpa, true)
-            else
-                qnhText = P.formatQnhValue(P.convertpressure(qnhHpa), false)
-            end
-            if qnhText then
-                table.insert(parts, "Q N H " .. P.addspaces(qnhText))
-            end
+    local useHpa = yal and yal.baroinhpa and get(yal.baroinhpa) == def.ON or false
+    local reportedHpa = metar_data.pressure and tonumber(metar_data.pressure.qnh_hpa)
+    local reportedText = nil
+    if reportedHpa then
+        reportedText = P.formatQnhValue(useHpa and reportedHpa or P.convertpressure(reportedHpa), useHpa)
+        if reportedText then
+            table.insert(parts, "Reported Q N H " .. P.addspaces(reportedText))
+        end
+    end
+
+    -- Do not attribute the pressure at the aircraft to a distant METAR station.
+    if yal and yal.getlocalqnh and yal.nearesticao and isProperty(yal.nearesticao) and P.isvalidicao(icaocode)
+        and P.extractprimaryicao(get(yal.nearesticao) or "") == string.upper(icaocode) then
+        local deparr = yal.flightstate == def.FLIGHTSTATEPREFLIGHT and def.DEPARTURE or def.ARRIVAL
+        local inches, hpa = yal.getlocalqnh(deparr, true)
+        local simulatedText = P.formatQnhValue(useHpa and hpa or inches, useHpa)
+        if simulatedText and simulatedText ~= reportedText then
+            table.insert(parts, "Simulated Q N H " .. P.addspaces(simulatedText))
         end
     end
 

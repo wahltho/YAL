@@ -202,7 +202,7 @@ function M.attach(P, def, helpers, settings)
         if not (preflight() and idle() and n("battery") == def.ON and n("mainbus") ~= def.OFF
             and n("taxilight") == def.OFF and cfg(def.CONFIGAUTOBARO) == def.ON and (n("groundspeed") or 0) < 45) then return false end
         local _, target = P.getlocalqnh(def.DEPARTURE, true)
-        return target == c.target and n("baroinhpa") == c.units and not P.isbarolocalqnhset(target)
+        return target ~= nil and target == c.target and n("baroinhpa") == c.units and not P.isbarolocalqnhset(target)
     end
     guards.tod_mcp_altitude = function(c)
         local tod, fmc, mcp = n("vnavtoddist"), n("fmccruisealt"), n("mcpaltitude")
