@@ -28,6 +28,8 @@ end
 local def = require("definitions")
 local helpers = require("helpers")
 local P = require("yal")
+local now = 100
+os.time = function() return now end
 local cfg = { [def.CONFIGAUTOBARO] = def.ON, [def.CONFIGAUTOFUNCTIONS] = def.ON,
     [def.CONFIGVOICEADVICEONLY] = def.OFF }
 P.configvalues = cfg
@@ -106,10 +108,11 @@ eq(P.lastQnhHpaDep, nil, "read-only probe does not latch pressure")
 pressure(def.DEPARTURE, 1021)
 pressure(def.ARRIVAL, 1021)
 refs[qnh] = 101300
-pressure(def.DEPARTURE, 1013, true)
-eq(P.lastQnhHpaDep, 1021, "standard-valued local pressure is valid without changing the latch")
+pressure(def.DEPARTURE, nil, true)
+eq(P.lastQnhHpaDep, 1021, "read-only pressure change leaves latch intact")
+eq(P.pendingQnhDep, nil, "read-only pressure change cannot start a timer")
 refs[qnh] = 102300
-pressure(def.ARRIVAL, 1023, true)
+pressure(def.ARRIVAL, nil, true)
 eq(P.lastQnhHpaArr, 1021, "read-only pressure change leaves latch intact")
 refs[qnh] = 102101.6875
 
@@ -240,5 +243,89 @@ P.desmetar.decodedmetar.pressure.qnh_hpa = 1021
 assert(not contains(report(P.desmetar), "Simulated Q N H"), "matching pressure announced only once")
 P.desmetar.decodedmetar.pressure = nil
 assert(contains(report(P.desmetar), "Simulated Q N H 1 0 2 1"), "local report without a pressure group")
+
+-- KTVL regression: two raw QNH targets three seconds apart after crossing TL.
+cfg[def.CONFIGAUTOBARO] = def.ON
+mode(def.OFF, def.ON)
+P.lastQnhHpaArr, P.pendingQnhArr = nil, nil
+refs.altitude, refs[qnh] = 6800, 101100
+cockpit(1023, def.OFF, def.ON)
+loop = {}
+now = 197
+assert(not transition.check(loop))
+eq(transition.advice(), "Set Q N H 1 0 1 1", "first valid QNH remains immediately available")
+now = 200
+refs[qnh] = 101000
+assert(not P.probeProcedureStep(loop, transition, nil, "Set Q N H 1 0 1 1"), "old queued advice is withdrawn on change")
+eq(P.pendingQnhArr, nil, "speech probe cannot start stabilization")
+assert(not transition.check(loop))
+eq(transition.branch(loop), "wait_for_transition", "pending pressure keeps the step open")
+eq(transition.advice(), nil, "suppress new advice during stabilization")
+eq(transition.confirm(), nil, "no confirmation of old pressure during stabilization")
+transition.action()
+eq(#writes, 0, "auto action also waits for stability")
+eq(#commands, 0, "STD untouched while pressure changes")
+now = 203
+eq(transition.advice(), nil, "no changed QNH after three seconds")
+assert(not contains(report(P.desmetar), "Simulated Q N H"), "METAR does not expose an unsettled target")
+now = 206
+pressure(def.ARRIVAL, nil, true)
+eq(P.lastQnhHpaArr, 1011, "read-only probe cannot commit an elapsed timer")
+eq(transition.advice(), "Set Q N H 1 0 1 0", "genuine change accepted after six seconds")
+eq(P.lastQnhHpaArr, 1010, "changed arrival target latched")
+eq(P.pendingQnhArr, nil, "accepted candidate cleared")
+eq(#spoken, 1, "transition callout remains one-shot")
+
+-- A transient spike is discarded; a new candidate restarts the full interval.
+now = 210
+refs[qnh] = 100900
+pressure(def.ARRIVAL, nil)
+now = 213
+refs[qnh] = 101000
+pressure(def.ARRIVAL, 1010)
+eq(P.pendingQnhArr, nil, "return to accepted pressure clears pending change")
+refs[qnh] = 100900
+pressure(def.ARRIVAL, nil)
+now = 216
+refs[qnh] = 100800
+pressure(def.ARRIVAL, nil)
+now = 219
+pressure(def.ARRIVAL, nil)
+now = 222
+pressure(def.ARRIVAL, 1008)
+now = 223
+refs[qnh] = 100700
+pressure(def.ARRIVAL, nil)
+now = 220
+pressure(def.ARRIVAL, nil)
+now = 226
+pressure(def.ARRIVAL, 1007)
+
+-- Ground Auto Mode applies the stabilized new value, not the old target.
+P.flightstate, refs.airgroundsensor = def.FLIGHTSTATEPREFLIGHT, def.ON
+P.lastQnhHpaDep, P.pendingQnhDep = nil, nil
+refs[qnh] = 101300
+pressure(def.DEPARTURE, 1013) -- 1013 is a valid local value even though close to STD.
+mode(def.ON, def.OFF)
+cockpit(1013, def.OFF, def.OFF)
+refs[qnh] = 101600
+now = 230
+groundTick()
+eq(#writes, 0, "auto ground change waits")
+now = 235
+groundTick()
+eq(#writes, 0, "auto ground waits full six seconds")
+now = 236
+groundTick()
+eq(#writes, 4, "stable ground pressure change applied on both altimeters")
+assert(P.isbarolocalqnhset(1016))
+eq(P.lastQnhHpaDep, 1016, "stable departure target latched")
+refs[qnh] = 101800
+groundTick()
+assert(P.pendingQnhDep ~= nil)
+refs[qnh] = 0
+groundTick()
+eq(P.lastQnhHpaDep, nil, "invalid pressure clears accepted target")
+eq(P.pendingQnhDep, nil, "invalid pressure clears candidate")
 
 print("test_simulated_qnh: all checks passed")

@@ -1908,6 +1908,8 @@ function P.YalinitGlobal()
     P.runwayFrictionSeen = nil
     P.lastQnhHpaDep = nil
     P.lastQnhHpaArr = nil
+    P.pendingQnhDep = nil
+    P.pendingQnhArr = nil
     P.lastQnhSourceDep = nil
     P.lastQnhSourceArr = nil
 
@@ -5743,6 +5745,7 @@ sasl.registerCommandHandler(my_command_toggletrimpopup, 0, P.toggletrimpopup_)
 
 --------------------------------------------------------------------------------------------------------------
 local QNH_HYSTERESIS_HPA = 0.3
+local QNH_CHANGE_STABLE_SEC = 6
 
 local function stabilize_qnh_hpa(raw, last_hpa)
     local rounded = helpers.roundnumber(raw, 0)
@@ -5761,6 +5764,25 @@ local function stabilize_qnh_hpa(raw, last_hpa)
     return last_hpa
 end
 
+local function qualify_qnh_change(raw, last_hpa, pending, readOnly)
+    local candidate = stabilize_qnh_hpa(raw, last_hpa)
+    if last_hpa == nil or candidate == last_hpa then
+        return candidate, nil
+    end
+
+    -- Neither act on the old value nor publish the new one while it is changing.
+    -- Speech probes must not advance the stability timer or commit a new target.
+    if readOnly then return nil, pending end
+    local now = os.time()
+    if not pending or pending.hpa ~= candidate or now < pending.since then
+        return nil, { hpa = candidate, since = now }
+    end
+    if now - pending.since < QNH_CHANGE_STABLE_SEC then
+        return nil, pending
+    end
+    return candidate, nil
+end
+
 function P.getlocalqnh(deparr, readOnly)
     readOnly = readOnly or P.speechProbeActive
 
@@ -5771,6 +5793,8 @@ function P.getlocalqnh(deparr, readOnly)
         if not readOnly then
             P.lastQnhHpaDep = nil
             P.lastQnhHpaArr = nil
+            P.pendingQnhDep = nil
+            P.pendingQnhArr = nil
         end
         return nil, nil
     end
@@ -5778,18 +5802,22 @@ function P.getlocalqnh(deparr, readOnly)
     local localqnhraw = aircraft_pas / 100
     local localqnhpas = nil
     if deparr == def.DEPARTURE then
-        localqnhpas = stabilize_qnh_hpa(localqnhraw, P.lastQnhHpaDep)
+        local pending
+        localqnhpas, pending = qualify_qnh_change(localqnhraw, P.lastQnhHpaDep, P.pendingQnhDep, readOnly)
         if not readOnly then
-            P.lastQnhHpaDep = localqnhpas
+            P.pendingQnhDep = pending
+            if localqnhpas then P.lastQnhHpaDep = localqnhpas end
             if not P.lastQnhSourceDep then
                 P.lastQnhSourceDep = "aircraft"
                 helpers.logInfoTS("QNH source DEP: sim/weather/aircraft/qnh_pas")
             end
         end
     elseif deparr == def.ARRIVAL then
-        localqnhpas = stabilize_qnh_hpa(localqnhraw, P.lastQnhHpaArr)
+        local pending
+        localqnhpas, pending = qualify_qnh_change(localqnhraw, P.lastQnhHpaArr, P.pendingQnhArr, readOnly)
         if not readOnly then
-            P.lastQnhHpaArr = localqnhpas
+            P.pendingQnhArr = pending
+            if localqnhpas then P.lastQnhHpaArr = localqnhpas end
             if not P.lastQnhSourceArr then
                 P.lastQnhSourceArr = "aircraft"
                 helpers.logInfoTS("QNH source ARR: sim/weather/aircraft/qnh_pas")
@@ -5799,7 +5827,7 @@ function P.getlocalqnh(deparr, readOnly)
         localqnhpas = helpers.roundnumber(localqnhraw, 0)
     end
 
-    local localqnhinch = helpers.convertpressure(localqnhpas)
+    local localqnhinch = localqnhpas and helpers.convertpressure(localqnhpas) or nil
     if not readOnly then sasl.logDebug("GETLOCALQNH: INCH " .. tostring(localqnhinch) .. " PAS " .. tostring(localqnhpas)) end
 
     return localqnhinch, localqnhpas
