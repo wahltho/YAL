@@ -1,5 +1,5 @@
 # Yet Another Linda (YAL) for Zibo Mod - User Manual
-Version 4.9b2 (beta; latest stable: 4.8)
+Version 4.9b3 (beta; latest stable: 4.8)
 (C) WAHLTHO 2023-2026
 VIRTUAL COPILOT PLUGIN FOR ZIBO MOD 738
 
@@ -10,9 +10,9 @@ VIRTUAL COPILOT PLUGIN FOR ZIBO MOD 738
 
 Install native SASL plugin updates with X-Plane closed, then restart X-Plane.
 The internal YAL updater does not install native plugin changes.
-YAL 4.8 includes SASL Free 3.23.3. Updates from 4.7 and older 4.8 beta versions
-therefore require MTK, SkunkCrafts or the complete ZIP, followed by an X-Plane
-restart. Preserve your existing configuration and `data/output` user data.
+YAL 4.9b3 includes SASL Free 3.23.4. To update from 4.9b2 or earlier, use
+MTK, standalone SkunkCrafts or the complete ZIP with X-Plane closed.
+Preserve your existing configuration and `data/output` user data.
 
 **Support**
 - Open `Plugins -> Yet Another Linda -> Support` to copy the official X-Plane.org support-page link or the YAL Discord invite to the clipboard.
@@ -170,7 +170,7 @@ The settings window allows detailed customization of all automatic features.
 - Auto Taxi Guidance (Visual): Enables the independent taxi popup.
 - Auto Taxiing (Experimental): Enables YAL auto taxiing on supported routes.
 - ATIS/CPDLC to Voice: Speaks supported Helper publications. Different voice sequences remain separate events even with identical text; legacy poll-count deduplication is unchanged. The mailbox is best-effort, not a lossless queue or an FMC-storage acknowledgement.
-- BetterPushback Integration: Enables BPB plan detection and pushback-aware taxi routing logic.
+- BetterPushback Integration: Enables BPB plan detection and pushback-aware taxi routing logic. In Voice Advice Only, Cockpit Init announces pushback planning once when opening the planner, with a suggested nose direction when available.
 - YANSH Integration / YANSH Automatic Fueling: Enables YANSH integration and optional auto-fueling.
 - Transport: Hoppie is the default. SayIntentions requires optional YAL Hoppie Helper configuration API v1; older, absent or unsupported Helpers leave SayIntentions unavailable, without preventing normal YAL use or legacy Hoppie integration.
 - Hoppie logon / SI pilot API key: Separate masked credentials. Both fields accept up to 256 printable ASCII bytes, excluding whitespace, backslash and both quote characters. Use the SI pilot API key, not a Hoppie logon or developer key. Invalid or overlong input is explicitly rejected without truncating it or replacing the previous setting. Empty credentials are allowed; clearing the active key saves a blocked configuration. Stored Hoppie credentials remain intact when selecting SI, but are never published as the SI legacy logon.
@@ -306,7 +306,7 @@ Not every approach has a tunable frequency or channel. For RNAV approaches, YAL 
 YAL announces and sets approach courses according to the selected approach and runway. It correctly distinguishes between magnetic and true-course cases where required and supports non-ILS approach families such as LOC, LDA, IGS, GLS, LPV and RNAV.
 
 ### Weather / METAR Handling
-YAL uses METAR data for weather reports, visibility and runway-related RVR where available. Weather callouts identify the reported QNH and, for the nearest airport, also the simulated QNH if it differs or no pressure is reported. For altimeter setting and local QNH advice, YAL uses only the QNH actually simulated at the aircraft. If simulated QNH is unavailable, no local pressure setting or advice is issued. Departure and nearest-airport METAR refreshes are limited to preflight. Destination METAR remains available for descent and arrival weather logic.
+YAL uses METAR data for weather reports, visibility and runway-related RVR where available. Weather callouts identify the reported QNH and, for the nearest airport, also the simulated QNH if it differs or no pressure is reported. For altimeter setting and local QNH advice, YAL uses only the QNH actually simulated at the aircraft. The first valid reading is used immediately. A changed reading must remain stable for six seconds before YAL uses it. If simulated QNH is unavailable, no local pressure setting or advice is issued. Departure and nearest-airport METAR refreshes are limited to preflight. Destination METAR remains available for descent and arrival weather logic.
 
 ### Update Check
 If enabled, YAL checks at startup whether newer YAL or Zibo versions are available and shows an update popup if appropriate. Stable builds use the stable YAL feed by default; the `Show beta updates` setting switches YAL to the prerelease feed used for beta/RC builds.

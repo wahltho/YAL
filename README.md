@@ -1,5 +1,5 @@
 # Yet Another Linda (YAL)
-**Version 4.9b2** (beta; latest stable: 4.8)
+**Version 4.9b3** (beta; latest stable: 4.8)
 
 *(C) WAHLTHO 2023-2026*
 
@@ -34,9 +34,9 @@ For technical issues, include X-Plane `Log.txt` and YAL `SASLLog.txt`.
 
 ## Optional: Skunkcrafts Beta Channel
 1. Keep both supplied updater configs in `X-Plane/Resources/plugins/YAL/`.
-2. Start X-Plane, open Skunkcrafts Updater and refresh.
-3. In the YAL settings window enable `Show beta updates`.
-4. Run the `YAL Beta` updater entry to install prerelease builds from the beta/RC feed.
+2. In the YAL settings window enable `Show beta updates` for prerelease notifications.
+3. Close X-Plane and refresh the standalone SkunkCrafts Updater.
+4. Run the `YAL Beta` updater entry, then restart X-Plane.
 5. To return to stable builds, disable `Show beta updates` and use the normal updater entry again.
 
 ## Requirements
@@ -57,6 +57,12 @@ YAL automates or advises normal cockpit flows for the Zibo 737 and provides addi
 - Taxi map, taxi routing, taxi guidance and experimental auto taxiing
 - Weather, METAR and runway/RVR related assistance
 - Optional update checks for YAL and Zibo
+
+## Changes in 4.9b3
+- Local altimeter settings and advice now use X-Plane's simulated QNH at departure and arrival, including after an in-flight restore. A changed value must remain stable for six seconds; the first valid reading is immediate.
+- The nearest-airport weather report distinguishes simulated QNH from reported METAR pressure when they differ or the report lacks pressure.
+- Cockpit Init in Voice Advice Only now announces pushback planning once when opening BetterPushback, including the suggested nose direction when available.
+- Updated SASL Free to 3.23.4 for Windows, macOS and Linux. Close X-Plane and use MTK, SkunkCrafts Beta or the full ZIP. The internal updater cannot install native binaries.
 
 ## Changes in 4.9b2
 - Hoppie logon codes now support up to 256 characters throughout typing, pasting, saving, loading and Helper configuration publication.
