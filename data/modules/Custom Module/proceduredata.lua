@@ -2891,6 +2891,20 @@ function M.fillProcedureTable()
                     end,
                     action = function(loop)
                         if not loop.bpbPlannerAttempted then
+                            -- Opening the planner satisfies check() before speech dispatch.
+                            -- This is a one-shot planning prompt, not a pending switch action.
+                            if P.configvalues[def.CONFIGVOICEADVICEONLY] == def.ON then
+                                local hint = P.getTaxiPushbackHint and P.getTaxiPushbackHint() or nil
+                                local message = "Plan Pushback"
+                                if hint and hint ~= "" then
+                                    message = message .. " (" .. hint .. ")"
+                                else
+                                    helpers.logInfoTS("Pushback: no direction hint from current DEP taxi geometry")
+                                end
+                                P.commandtableentry(def.TEXT, message,
+                                    P.procedureSpeechKey(loop.lock, "plan_pushback", "advice"))
+                                loop.adviceQueuedForStep = loop.currentStepName
+                            end
                             helpers.command_once("BetterPushback/start_planner")
                             loop.bpbPlannerAttempted = true
                         end
@@ -2907,14 +2921,6 @@ function M.fillProcedureTable()
                         return false
                     end,
                     runActionInAdviceMode = true,
-                    advice = function()
-                        local hint = P.getTaxiPushbackHint and P.getTaxiPushbackHint() or nil
-                        if hint and hint ~= "" then
-                            return "Plan Pushback (" .. hint .. ")"
-                        end
-                        if not P.speechProbeActive then helpers.logInfoTS("Pushback: no direction hint from current DEP taxi geometry") end
-                        return "Plan Pushback"
-                    end,
                     confirm = "Plan Pushback",
                     nextStep = 'wait_for_pushback_planner'
                 },
