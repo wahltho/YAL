@@ -182,10 +182,75 @@ end
 
  
 
+local function settingsForDisk(candidate)
+    local disk = {}
+    for key, value in pairs(candidate) do
+        local defn = settingsDefinition[key]
+        -- SASL infers numbers even for Lua strings. Keep the original spelling
+        -- (including leading zeros) and mark only values we actually encoded.
+        if defn and defn.type == "string" and key ~= def.CONFIGSAVENUMBER
+            and type(value) == "string" and tonumber(value) ~= nil then
+            disk[key] = ":" .. value
+            disk[key .. "__yal_text"] = 1
+        else
+            disk[key] = value
+        end
+    end
+    return disk
+end
+
+local function stripTypeAnnotations(values)
+    -- SASL info writes metadata alongside values, including in nested blocks.
+    local remove = {}
+    for key, value in pairs(values) do
+        if type(key) == "string" and key:sub(-8) == "__type__" and values[key:sub(1, -9)] ~= nil
+            and (value == "string" or value == "number" or value == "boolean" or value == "table" or value == "nil") then
+            remove[#remove + 1] = key
+        elseif type(value) == "table" then
+            stripTypeAnnotations(value)
+        end
+    end
+    for _, key in ipairs(remove) do values[key] = nil end
+end
+
+local function readSettingsFile(path)
+    local values = sasl.readConfig(path, settingFormat)
+    if type(values) == "table" then
+        stripTypeAnnotations(values)
+        -- SASL info reads "" as an empty table even with a string type marker.
+        -- Decode only optional text fields, never new input or nonempty tables.
+        for key, defn in pairs(settingsDefinition) do
+            local value = values[key]
+            if defn.type == "string" and values[key .. "__yal_text"] == 1
+                and type(value) == "string" and value:sub(1, 1) == ":" and tonumber(value:sub(2)) ~= nil then
+                values[key] = value:sub(2)
+                values[key .. "__yal_text"] = nil
+            elseif defn.type == "string" and defn.dvalue == "" and type(value) == "table" and next(value) == nil then
+                values[key] = ""
+            end
+        end
+    end
+    return values
+end
+
 local function copySettings(values)
     local copy = {}
-    for key, value in pairs(values or {}) do copy[key] = value end
+    for key, value in pairs(values or {}) do
+        copy[key] = type(value) == "table" and copySettings(value) or value
+    end
     return copy
+end
+
+local function sameValue(a, b)
+    if a == b then return true end
+    if type(a) ~= "table" or type(b) ~= "table" then return false end
+    for key, value in pairs(a) do
+        if not sameValue(value, b[key]) then return false end
+    end
+    for key in pairs(b) do
+        if a[key] == nil then return false end
+    end
+    return true
 end
 
 local function validateHoppieSettings(values, previous)
@@ -213,10 +278,9 @@ local function validateHoppieSettings(values, previous)
                 end
             end
             if reason then
-                -- Only carry an unchanged, already persisted scalar through unrelated saves.
+                -- Only carry an unchanged, already persisted value through unrelated saves.
                 -- Never coerce credentials or send them to the helper.
-                if not previous or previous[name] ~= key or
-                    (type(key) ~= "string" and type(key) ~= "number" and type(key) ~= "boolean") then
+                if not previous or not sameValue(previous[name], key) then
                     return false, "Not applied: " .. label .. reason
                 end
                 blocked = blocked or ("Helper configuration blocked: " .. label .. reason)
@@ -245,7 +309,7 @@ local function settingsReadbackError(candidate, readOK, stored)
         for key in pairs(settingsDefinition) do keys[#keys + 1] = key end
         table.sort(keys)
         for _, key in ipairs(keys) do
-            if candidate[key] ~= stored[key] then
+            if not sameValue(candidate[key], stored[key]) then
                 detail = key .. " expected " .. settingValueShape(candidate[key]) .. ", read " .. settingValueShape(stored[key])
                 break
             end
@@ -350,24 +414,19 @@ function P.writeSettings(currentSetting, suppressReload)
     if not valid then return failed(err) end
     candidate = checkSettings(candidate)
     local staging = settingPath .. ".tmp"
-    local ok, written = pcall(sasl.writeConfig, staging, settingFormat, candidate)
+    local ok, written = pcall(sasl.writeConfig, staging, settingFormat, settingsForDisk(candidate))
     if not ok or written ~= true then
         os.remove(staging)
         return failed("Not applied: unable to write settings to disk")
     end
-    local readOK, stored = pcall(sasl.readConfig, staging, settingFormat)
+    local readOK, stored = pcall(readSettingsFile, staging)
     local matches = readOK and type(stored) == "table"
     if matches then
         local slot = stored[def.CONFIGSAVENUMBER]
         if type(slot) == "number" and slot >= 0 and slot <= 8 and slot == math.floor(slot) then
             stored[def.CONFIGSAVENUMBER] = tostring(slot)
         end
-        for key, value in pairs(candidate) do
-            if stored[key] ~= value then matches = false; break end
-        end
-        for key, value in pairs(stored) do
-            if candidate[key] ~= value then matches = false; break end
-        end
+        matches = sameValue(candidate, stored)
     end
     if not matches then
         os.remove(staging)
@@ -403,7 +462,7 @@ end
 
 function P.getSettings()
     P.newSettingsAvailable = false
-    local ok, lSettings = pcall(sasl.readConfig, settingPath, settingFormat)
+    local ok, lSettings = pcall(readSettingsFile, settingPath)
     if ok and lSettings == nil then
         local exists, _, code = os.rename(settingPath, settingPath)
         if exists or code ~= 2 then ok = false end

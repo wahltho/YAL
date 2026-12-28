@@ -41,6 +41,81 @@ end
 local ok, failure = pcall(function()
     local settings = loadIn(root .. "data/modules/Custom Module/settings.lua", env)
     check(not settings.lastSaveError, settings.lastSaveError)
+    local defaults = copy(settings.appSettings)
+    local function verifyAll(expected)
+        local saved, err = settings.writeSettings(expected)
+        check(saved, err)
+        local current, readError = settings.getSettings()
+        check(not readError, readError)
+        local restarted = loadIn(root .. "data/modules/Custom Module/settings.lua", env)
+        check(not restarted.lastSaveError, restarted.lastSaveError)
+        for key, value in pairs(expected) do
+            check(current[key] == value and restarted.appSettings[key] == value, "roundtrip mismatch: " .. key)
+        end
+        for key in pairs(restarted.appSettings) do
+            check(expected[key] ~= nil, "unexpected setting on restart")
+        end
+    end
+    local count = 0
+    for _ in pairs(defaults) do count = count + 1 end
+    verifyAll(defaults)
+    -- Run the production command against a fresh SASL file, without any speech or provider.
+    settings.appSettings.VOICEADVICEONLY = def.OFF
+    check(settings.writeSettings(settings.appSettings))
+    local file = assert(io.open(root .. "data/modules/Custom Module/yal.lua", "rb"))
+    local source = file:read("*a")
+    file:close()
+    local first = assert(source:find("function P.toggleadviceonly()", 1, true))
+    local last = assert(source:find("\nend", first, true))
+    local runtime = { P = { configvalues = copy(settings.appSettings), commandtableentry = function() end },
+        settings = settings, def = def }
+    setfenv(assert(loadstring(source:sub(first, last + 3))), runtime)()
+    for _, value in ipairs({ def.ON, def.OFF }) do
+        check(runtime.P.toggleadviceonly())
+        check(not settings.lastSaveError, settings.lastSaveError)
+        local restarted = loadIn(root .. "data/modules/Custom Module/settings.lua", env)
+        check(restarted.appSettings.VOICEADVICEONLY == value, "Voice Advice toggle failed to persist")
+    end
+    print("SASL Voice Advice toggle: PASS")
+    check(sasl.writeConfig(path, "info", { HOPPIEID = { item = "synthetic" }, VOICEADVICEONLY = 0 }))
+    local blocked = loadIn(root .. "data/modules/Custom Module/settings.lua", env)
+    check(blocked.hoppieConfigError and not blocked.lastSaveError)
+    blocked.appSettings.VOICEADVICEONLY = 1
+    check(blocked.writeSettings(blocked.appSettings))
+    local reloaded = loadIn(root .. "data/modules/Custom Module/settings.lua", env)
+    check(reloaded.hoppieConfigError and reloaded.appSettings.HOPPIEID.item == "synthetic")
+    check(reloaded.appSettings.VOICEADVICEONLY == 1)
+    check(not reloaded.writeSettings({ HOPPIEID = { item = "changed" } }))
+    check(os.remove(path))
+    settings = loadIn(root .. "data/modules/Custom Module/settings.lua", env)
+    for _, bound in ipairs({ -1000000, 1000000 }) do
+        local expected = copy(defaults)
+        for key, value in pairs(defaults) do
+            if type(value) == "number" then expected[key] = settings.normalizeNumberSettingValue(key, bound) end
+        end
+        expected.HOPPIENETWORK = "SAYINTENTIONS"
+        expected.IGNOREDYALUPDATEVERSION = "yal@4.9b4"
+        expected.IGNOREDZIBOUPDATEVERSION = "zibo@4.05.35"
+        expected.IGNOREDVNAVTABLEPACKAGE = "levelup@1.2.3"
+        expected.SAVENUMBER = "1-8"
+        expected.HOPPIEID, expected.HOPPIESIID = "00012345678901234", "synthetic-si"
+        verifyAll(expected)
+    end
+    for _, value in ipairs({ "0", "1", "8", "1-4", "5-8", "1-8" }) do
+        local expected = copy(defaults)
+        expected.SAVENUMBER = value
+        expected.BRIGHTMAINPANEL, expected.TAXIMAPZOOM = 0.3, 1.25
+        expected.VOICEADVICEONLY, expected.AUTOFUNCTIONS = 0, 0
+        verifyAll(expected)
+        expected.VOICEADVICEONLY = 1
+        verifyAll(expected)
+    end
+    for _, key in ipairs({ "00123", "0", "1e10", "true", "false", ":00123", "TEST#123", "key;123" }) do
+        local expected = copy(defaults)
+        expected.HOPPIEID, expected.HOPPIESIID = key, key
+        verifyAll(expected)
+    end
+    print("SASL settings roundtrip: " .. count .. " settings, defaults, bounds, slots and mixed values PASS")
     for _, network in ipairs({ "HOPPIE", "SAYINTENTIONS" }) do
         for _, length in ipairs({ 0, 16, 17, 32, 256 }) do
             for _, digitsOnly in ipairs({ false, true }) do

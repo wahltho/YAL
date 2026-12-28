@@ -54,6 +54,14 @@ local function fixture(initial, faults)
             if values and (values.SAVENUMBER == "1" or values.SAVENUMBER == "0") then
                 values.SAVENUMBER = tonumber(values.SAVENUMBER)
             end
+            if F.saslEmptyTables and values then
+                local metadata = {}
+                for key, value in pairs(values) do
+                    metadata[key .. "__type__"] = type(value)
+                    if value == "" then values[key] = {} end
+                end
+                for key, value in pairs(metadata) do values[key] = value end
+            end
             if F.readback and p ~= path then return F.readback(values) end
             return values
         end,
@@ -253,7 +261,42 @@ do
     F.init(); assert(not F.P.readconfig() and F.P.hoppie.config_seq.value == 0)
 end
 
+-- SASL info returns an empty table for an empty string, even with __type__ string.
+for _, initial in ipairs({ {}, { HOPPIEID = "", HOPPIESIID = "", VOICEADVICEONLY = 0 },
+    { HOPPIEID = "synthetic-key", HOPPIESIID = "", VOICEADVICEONLY = 0 } }) do
+    local F = fixture(initial, { saslEmptyTables = true, windows = true })
+    F.init()
+    assert(F.P.readconfig() and not F.settings.hoppieConfigError)
+    assert(F.settings.appSettings.HOPPIEID__type__ == nil)
+    assert(F.settings.appSettings.HOPPIEID == (initial.HOPPIEID or ""))
+    assert(F.settings.appSettings.HOPPIESIID == "")
+    assert(F.save({ VOICEADVICEONLY = 0 }))
+    assert(F.P.readconfig())
+    assert(F.P.toggleadviceonly() and F.files[F.path].VOICEADVICEONLY == 1)
+    local comp = F.setup()
+    assert(comp:saveValue("HEADINGSYNCINTERVAL", 30))
+    local restarted = fixture(F.files[F.path], { saslEmptyTables = true })
+    assert(restarted.settings.appSettings.VOICEADVICEONLY == 1)
+    assert(restarted.settings.appSettings.HEADINGSYNCINTERVAL == 30)
+    assert(restarted.settings.appSettings.HOPPIEID == (initial.HOPPIEID or ""))
+    assert(not F.save({ HOPPIEID = {} }), "new tables are not valid credentials")
+    assert(not F.save({ HOPPIEID = { value = "synthetic-key" } }))
+end
+
 -- An invalid value already on disk must not block unrelated preferences.
+do
+    local F = fixture({ HOPPIEID = { item = "synthetic", item__type__ = "string" },
+        HOPPIESIID = "", HOPPIESIID__type__ = "nil", VOICEADVICEONLY = 0 })
+    F.init()
+    assert(F.settings.hoppieConfigError and F.P.hoppie.config_seq.value == 0)
+    assert(F.P.toggleadviceonly() and F.files[F.path].VOICEADVICEONLY == 1)
+    assert(F.files[F.path].HOPPIEID.item == "synthetic" and F.files[F.path].HOPPIESIID__type__ == nil)
+    F.settings.appSettings.HOPPIEID.item = "changed"
+    assert(not F.settings.writeSettings(F.settings.appSettings))
+    assert(F.settings.appSettings.HOPPIEID.item == "synthetic" and F.P.hoppie.config_seq.value == 0)
+    assert(F.save({ HOPPIEID = "corrected-key" }) and not F.settings.hoppieConfigError)
+end
+
 for _, bad in ipairs({ 123456789, false, "bad key", string.rep("x", 257) }) do
     for _, field in ipairs({ "HOPPIEID", "HOPPIESIID" }) do
         local other = field == "HOPPIEID" and "HOPPIESIID" or "HOPPIEID"
