@@ -103,7 +103,7 @@ local function fixture(initial, faults)
     local P = { configvalues = copy(F.settings.appSettings), commandtable = {} }
     env.P, env.yal, F.P = P, P, P
     for _, name in ipairs({ "HoppieHelperIsInstalled", "refreshHoppieHelperStatus", "publishHoppieConfiguration",
-        "readconfig", "commandtableentry", "commandtableloop", "getSpeakStringPriority" }) do install(name, env) end
+        "readconfig", "toggleadviceonly", "commandtableentry", "commandtableloop", "getSpeakStringPriority" }) do install(name, env) end
     P.ziboPortOwnsConfig = function() return true end
     P.initDevReloadControls = noop
     P.defaultSpeakStringKey = function(_, text) return "ordinary:" .. text end
@@ -253,6 +253,38 @@ do
     F.init(); assert(not F.P.readconfig() and F.P.hoppie.config_seq.value == 0)
 end
 
+-- An invalid value already on disk must not block unrelated preferences.
+for _, bad in ipairs({ 123456789, false, "bad key", string.rep("x", 257) }) do
+    for _, field in ipairs({ "HOPPIEID", "HOPPIESIID" }) do
+        local other = field == "HOPPIEID" and "HOPPIESIID" or "HOPPIEID"
+        local F = fixture({ [field] = bad, [other] = "retained-key", VOICEADVICEONLY = 0,
+            HOPPIENETWORK = "SAYINTENTIONS", AUTOFUNCTIONS = 0 }, { windows = true })
+        F.init()
+        assert(F.settings.hoppieConfigError and F.P.hoppie.config_seq.value == 0)
+        assert(F.P.toggleadviceonly())
+        assert(F.files[F.path].VOICEADVICEONLY == 1, "invalid saved key blocked Voice Advice")
+        assert(F.files[F.path][field] == bad and F.files[F.path][other] == "retained-key")
+        assert(F.P.readconfig() and F.P.configvalues.VOICEADVICEONLY == 1)
+        assert(F.settings.hoppieConfigError and F.P.hoppie.config_seq.value == 0)
+        local comp = F.setup()
+        local hit = F.hit(comp, field)
+        comp:onMouseDown(hit.x + 1, hit.y + 1, 1)
+        comp:onKeyDown(13)
+        assert(F.files[F.path][field] == bad and F.P.hoppie.config_seq.value == 0)
+        assert(not F.save({ [field] = "new invalid key" }))
+        assert(not F.save({ [other] = string.rep("z", 257) }))
+        assert(F.files[F.path][field] == bad and F.files[F.path][other] == "retained-key")
+        local restart = fixture(F.files[F.path])
+        restart.init()
+        assert(restart.settings.appSettings.VOICEADVICEONLY == 1 and restart.settings.appSettings.AUTOFUNCTIONS == 0)
+        assert(restart.settings.appSettings.HOPPIENETWORK == "SAYINTENTIONS")
+        assert(restart.save({ [field] = "corrected-key" }))
+        assert(not restart.settings.hoppieConfigError and restart.P.hoppie.config_seq.value == 1)
+        assert(restart.P.hoppie.si_logon.value == restart.files[restart.path].HOPPIESIID)
+        assert(not restart.save({ [field] = bad }))
+    end
+end
+
 -- Invalid explicit provider/key fails closed; empty active keys are allowed as blocked commits.
 do
     local F = fixture({ HOPPIENETWORK = "INVALID", HOPPIEID = "must-not-arm" })
@@ -328,8 +360,8 @@ for _, network in ipairs({ "HOPPIE", "SAYINTENTIONS" }) do
         F.private(oversized, "original-key", "inactive-key")
     end
     local F = fixture({ HOPPIENETWORK = network, [field] = string.rep("y", 257), AUTOFUNCTIONS = 0 })
-    assert(F.settings.lastSaveError and #F.settings.appSettings[field] == 257 and #F.files[F.path][field] == 257)
-    F.init(); assert(not F.P.readconfig() and F.P.hoppie.config_seq.value == 0)
+    assert(F.settings.hoppieConfigError and #F.settings.appSettings[field] == 257 and #F.files[F.path][field] == 257)
+    F.init(); assert(F.P.readconfig() and F.P.hoppie.config_seq.value == 0)
     assert(F.save({ [field] = "corrected-key" }))
     assert(F.P.hoppie[ref].value == "corrected-key" and F.settings.appSettings.AUTOFUNCTIONS == 0)
     F.files[F.path][field] = string.rep("z", 257)

@@ -712,7 +712,11 @@ function M.newComponent(_)
             local txt = self._editText or ""
             local minL = self._focus.minLen or (kind == "number" and 1 or 0)
             local maxL = self._focus.maxLen or 10
-            if #txt >= minL and #txt <= maxL then
+            local original = settings.appSettings[self._focus.key]
+            if self._focus.secret and type(original) ~= "string" and txt == tostring(original or "") then
+                -- Confirming the displayed value must not turn a non-text preference into a key.
+                self._saveMessage = settings.hoppieConfigError
+            elseif #txt >= minL and #txt <= maxL then
                 if kind == "number" then
                     self:saveValue(self._focus.key, settings.normalizeNumberSettingValue(self._focus.key, txt))
                 else

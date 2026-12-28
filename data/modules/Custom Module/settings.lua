@@ -188,27 +188,46 @@ local function copySettings(values)
     return copy
 end
 
-function P.validateHoppieSettings(values)
+local function validateHoppieSettings(values, previous)
     local network = values[def.CONFIGHOPPIENETWORK]
     if network ~= nil and network ~= "HOPPIE" and network ~= "SAYINTENTIONS" then
         return false, "Not applied: invalid transport provider"
     end
+    local blocked
     for _, name in ipairs({ def.CONFIGHOPPIEID, def.CONFIGHOPPIESIID }) do
         local key = values[name]
         local label = name == def.CONFIGHOPPIEID and "Hoppie code" or "SI pilot API key"
         if key ~= nil then
-            if type(key) ~= "string" or #key > P.HOPPIE_CREDENTIAL_MAX_LENGTH then
-                return false, "Not applied: " .. label .. " must be at most 256 ASCII characters"
-            end
-            for i = 1, #key do
-                local byte = key:byte(i)
-                if byte < 33 or byte > 126 or byte == 34 or byte == 39 or byte == 92 then
-                    return false, "Not applied: " .. label .. " contains whitespace or unsupported characters"
+            local reason
+            if type(key) ~= "string" then
+                reason = " must be text"
+            elseif #key > P.HOPPIE_CREDENTIAL_MAX_LENGTH then
+                reason = " must be at most 256 ASCII characters"
+            else
+                for i = 1, #key do
+                    local byte = key:byte(i)
+                    if byte < 33 or byte > 126 or byte == 34 or byte == 39 or byte == 92 then
+                        reason = " contains whitespace or unsupported characters"
+                        break
+                    end
                 end
+            end
+            if reason then
+                -- Only carry an unchanged, already persisted scalar through unrelated saves.
+                -- Never coerce credentials or send them to the helper.
+                if not previous or previous[name] ~= key or
+                    (type(key) ~= "string" and type(key) ~= "number" and type(key) ~= "boolean") then
+                    return false, "Not applied: " .. label .. reason
+                end
+                blocked = blocked or ("Helper configuration blocked: " .. label .. reason)
             end
         end
     end
-    return true
+    return true, nil, blocked
+end
+
+function P.validateHoppieSettings(values)
+    return validateHoppieSettings(values)
 end
 
 local function settingValueShape(value)
@@ -280,6 +299,8 @@ local function checkSettings(tableTocheck)
                     result = true
                 end
             end
+        elseif (k == def.CONFIGHOPPIEID or k == def.CONFIGHOPPIESIID) and tableTocheck[k] ~= nil then
+            -- Already checked above; preserve even a blocked stored value for explicit correction.
         elseif defn.type == "string" then
             local val = tableTocheck[k]
             if type(val) == "number" and k == def.CONFIGIGNOREDYALUPDATEVERSION then
@@ -318,7 +339,7 @@ end
 
 function P.writeSettings(currentSetting, suppressReload)
     local candidate = copySettings(currentSetting)
-    local valid, err = P.validateHoppieSettings(candidate)
+    local valid, err, blocked = validateHoppieSettings(candidate, P.acceptedSettings)
     local function failed(message)
         -- Some legacy callers edit appSettings in place. Restore the last accepted copy.
         P.appSettings = copySettings(P.acceptedSettings or defaultSettings)
@@ -372,12 +393,12 @@ function P.writeSettings(currentSetting, suppressReload)
     end
     P.appSettings = candidate
     P.acceptedSettings = copySettings(candidate)
-    P.lastSaveError, P.hoppieConfigError = nil, nil
+    P.lastSaveError, P.hoppieConfigError = nil, blocked
     if suppressReload ~= true then
         P.newSettingsAvailable = true
     end
-    if P.onSaved then P.onSaved(candidate) end
-    return true, P.hoppieCredentialWarning(candidate)
+    if not blocked and P.onSaved then P.onSaved(candidate) end
+    return true, blocked or P.hoppieCredentialWarning(candidate)
 end
 
 function P.getSettings()
@@ -392,7 +413,7 @@ function P.getSettings()
         P.appSettings = copySettings(P.acceptedSettings or defaultSettings)
         return P.appSettings, P.lastSaveError
     end
-    local valid, err = P.validateHoppieSettings(lSettings or {})
+    local valid, err, blocked = validateHoppieSettings(lSettings or {}, P.acceptedSettings or lSettings)
     if not valid then
         P.hoppieConfigError, P.lastSaveError = err, err
         if not P.acceptedSettings then
@@ -415,14 +436,14 @@ function P.getSettings()
         for key, value in pairs(lSettings) do P.acceptedSettings[key] = value end
     end
     local currentSetting, result = checkSettings(lSettings)
-    if result == true then
+    if result == true and not blocked then
         local saved, saveError = P.writeSettings(currentSetting, true)
         if not saved then return P.appSettings, saveError end
     end
 
     P.appSettings = currentSetting
     P.acceptedSettings = copySettings(currentSetting)
-    P.hoppieConfigError, P.lastSaveError = nil, nil
+    P.hoppieConfigError, P.lastSaveError = blocked, nil
     return currentSetting
 end
 
