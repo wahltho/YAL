@@ -1,5 +1,5 @@
 # Yet Another Linda (YAL)
-**Version 4.9b4** (beta; latest stable: 4.8)
+**Version 4.9b5** (beta; latest stable: 4.8)
 
 *(C) WAHLTHO 2023-2026*
 
@@ -57,6 +57,10 @@ YAL automates or advises normal cockpit flows for the Zibo 737 and provides addi
 - Taxi map, taxi routing, taxi guidance and experimental auto taxiing
 - Weather, METAR and runway/RVR related assistance
 - Optional update checks for YAL and Zibo
+
+## Changes in 4.9b5
+- Fixed settings persistence when SASL reads empty text fields as tables. Voice Advice Only and other settings now save even with blank Hoppie or SayIntentions credentials.
+- YAL preserves numeric-looking codes, including leading zeros, and ignores SASL type annotations during save verification. No native SASL change.
 
 ## Changes in 4.9b4
 - Fixed a settings save failure: an invalid Hoppie or SayIntentions credential already in the preferences no longer prevents saving unrelated changes such as Voice Advice Only.
