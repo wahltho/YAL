@@ -1,5 +1,5 @@
 # Yet Another Linda (YAL) for Zibo Mod - User Manual
-Version 4.9b3 (beta; latest stable: 4.8)
+Version 4.9b4 (beta; latest stable: 4.8)
 (C) WAHLTHO 2023-2026
 VIRTUAL COPILOT PLUGIN FOR ZIBO MOD 738
 
@@ -10,7 +10,7 @@ VIRTUAL COPILOT PLUGIN FOR ZIBO MOD 738
 
 Install native SASL plugin updates with X-Plane closed, then restart X-Plane.
 The internal YAL updater does not install native plugin changes.
-YAL 4.9b3 includes SASL Free 3.23.4. To update from 4.9b2 or earlier, use
+YAL 4.9b4 includes SASL Free 3.23.4. To update from 4.9b2 or earlier, use
 MTK, standalone SkunkCrafts or the complete ZIP with X-Plane closed.
 Preserve your existing configuration and `data/output` user data.
 
@@ -173,6 +173,7 @@ The settings window allows detailed customization of all automatic features.
 - BetterPushback Integration: Enables BPB plan detection and pushback-aware taxi routing logic. In Voice Advice Only, Cockpit Init announces pushback planning once when opening the planner, with a suggested nose direction when available.
 - YANSH Integration / YANSH Automatic Fueling: Enables YANSH integration and optional auto-fueling.
 - Transport: Hoppie is the default. SayIntentions requires optional YAL Hoppie Helper configuration API v1; older, absent or unsupported Helpers leave SayIntentions unavailable, without preventing normal YAL use or legacy Hoppie integration.
+- An invalid credential already in the preferences does not prevent saving other settings. YAL keeps the stored value and blocks publication of the Helper configuration until the entry is corrected.
 - Hoppie logon / SI pilot API key: Separate masked credentials. Both fields accept up to 256 printable ASCII bytes, excluding whitespace, backslash and both quote characters. Use the SI pilot API key, not a Hoppie logon or developer key. Invalid or overlong input is explicitly rejected without truncating it or replacing the previous setting. Empty credentials are allowed; clearing the active key saves a blocked configuration. Stored Hoppie credentials remain intact when selecting SI, but are never published as the SI legacy logon.
 - Helper status: The selector is the desired configuration, not confirmation of the active network. Active provider, configuration source and state are shown separately. Helper preferences may override YAL. Provider, active-key and source changes require a full X-Plane restart; YAL publishes saved changes immediately so the Helper can block obsolete work, but does not switch providers live or fall back automatically. YAL remains usable without Helper or credentials.
 - Show beta updates: Uses the prerelease update feed for beta/RC builds. Keep it off for the stable channel.

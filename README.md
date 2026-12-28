@@ -1,5 +1,5 @@
 # Yet Another Linda (YAL)
-**Version 4.9b3** (beta; latest stable: 4.8)
+**Version 4.9b4** (beta; latest stable: 4.8)
 
 *(C) WAHLTHO 2023-2026*
 
@@ -57,6 +57,10 @@ YAL automates or advises normal cockpit flows for the Zibo 737 and provides addi
 - Taxi map, taxi routing, taxi guidance and experimental auto taxiing
 - Weather, METAR and runway/RVR related assistance
 - Optional update checks for YAL and Zibo
+
+## Changes in 4.9b4
+- Fixed a settings save failure: an invalid Hoppie or SayIntentions credential already in the preferences no longer prevents saving unrelated changes such as Voice Advice Only.
+- YAL preserves the stored value, blocks Helper configuration until corrected and rejects new invalid entries. SASL Free remains at 3.23.4.
 
 ## Changes in 4.9b3
 - Local altimeter settings and advice now use X-Plane's simulated QNH at departure and arrival, including after an in-flight restore. A changed value must remain stable for six seconds; the first valid reading is immediate.
