@@ -32,6 +32,7 @@ helpers = {
     isvalidicao = function(value) return type(value) == "string" and #value == 4 end,
     isvalidrwy = function(value) return type(value) == "string" and #value >= 2 end,
     parseSelectedApproachId = realHelpers.parseSelectedApproachId,
+    spellNato = realHelpers.spellNato,
     resolveApproachGuidanceCapabilities = function()
         return { expectedLateralMode = facRequired and "FAC" or "LNAV" }
     end
@@ -341,6 +342,21 @@ yal.updateAutoUnicomDescentEvents()
 assert(yal.autoUnicomRuntime.sent["arrival.descent_entry"], "current descent observation retries after missing inputs resolve")
 assert(yal.autoUnicomRuntime.descentFromPressureAltitude == 11900, "observed pressure is not fabricated from planned FL")
 
+for _, loss in ipairs({ 200, 201 }) do
+    reset()
+    yal.descentEntryReason = "descent"
+    yal.autoUnicomRuntime.descentFromAltitude = 39000
+    yal.autoUnicomRuntime.descentFromPressureAltitude = 39000
+    refs.altitude, refs.altitude_ft, refs.pressurealtitudeft = 38550, 38550, 38550
+    accepted = false
+    yal.updateAutoUnicomDescentEvents()
+    refs.altitude, refs.altitude_ft, refs.pressurealtitudeft = 38550 - loss, 38550 - loss, 38550 - loss
+    accepted = true
+    yal.updateAutoUnicomDescentEvents()
+    assert(count("arrival.on_descent") == (loss == 200 and 1 or 0),
+        "retry distance starts at confirmation, not the reported origin")
+end
+
 reset()
 hold = { active = true, waypoint = "BIRCO", path_type = "HM", entry_complete = false,
     target_altitude_ft = 5100 }
@@ -632,7 +648,7 @@ do
         "request_channels", "voice_result_seq", "voice_result_code" }) do
         apiRefs[field] = "test_api_" .. field
     end
-    local function setup(altitude, entryPending)
+    local function setup(altitude, entryPending, beforeDescent)
         reset()
         writes = {}
         refs.altitude, refs.altitude_ft, refs.pressurealtitudeft = altitude, altitude, altitude
@@ -656,9 +672,45 @@ do
         })
         yal.setRuntimeEventSink(function(id, payload) return adapter.handleYalEvent(id, payload, now) end)
         adapter.tick(true, now)
+        if beforeDescent then beforeDescent() end
         yal.updateAutoUnicomDescentEvents()
         assert(adapter.getDebugState().queue_depth == 1, "real producer queued exactly one current arrival")
     end
+
+    local function checkDescentOrigin(level, observed, pressure, expected, spoken, reload, delayed)
+        setup(observed, true, function()
+            yal.fmctranslvl, yal.fmccruisealt = "tl", "cruise"
+            refs.tl, refs.cruise = 6000, 41000
+            yal.descentEntryReason = "descent"
+            yal.flightstate, refs.fmsflightphase = def.FLIGHTSTATECRUISE, def.FMSFLIGHTPHASE_CRUISE
+            yal.autoUnicomRuntime.cruiseInitialized = true
+            yal.autoUnicomRuntime.cruiseWaypoint = "BIRCO"
+            yal.autoUnicomRuntime.cruiseLastReportAt = now
+            refs.altitude, refs.altitude_ft, refs.pressurealtitudeft = level, level, level + 2
+            refs.verticalspeed = 0
+            yal.updateAutoUnicomCruiseEvent()
+            refs.fmsflightphase, refs.verticalspeed = def.FMSFLIGHTPHASE_DESCENT, -1103
+            refs.altitude, refs.altitude_ft, refs.pressurealtitudeft = observed, observed, pressure
+            if reload then yal.baselineAutoUnicomRuntimeEvents() end
+            yal.updateAutoUnicomCruiseEvent()
+            if delayed then
+                now = 12
+                refs.altitude, refs.altitude_ft, refs.pressurealtitudeft = 38550, 38550, 38550
+                yal.updateAutoUnicomCruiseEvent()
+            end
+            yal.flightstate = def.FLIGHTSTATEAPPROACH
+        end)
+        refs[apiRefs.transport_state] = 5
+        adapter.tick(true, now + 1)
+        assert(#writes == 1 and writes[1]:find("descent started from " .. expected, 1, true), tostring(writes[1]))
+        local voice = refs[apiRefs.request_voice_text]
+        assert(refs[apiRefs.request_channels] == 3 and voice:find("descent started from " .. spoken, 1, true), tostring(voice))
+    end
+    checkDescentOrigin(39000, 38956, 38933, "FL390", "flight level tree niner zero")
+    checkDescentOrigin(39000, 38956, 38933, "FL390", "flight level tree niner zero", false, true)
+    checkDescentOrigin(40500, 40430, 40428, "FL405", "flight level fower zero fife")
+    checkDescentOrigin(39000, 38956, 38933, "FL389", "flight level tree eight niner", true)
+    checkDescentOrigin(39000, 37000, 37000, "FL370", "flight level tree seven zero")
 
     setup(6000)
     refs.fmsfplnnavid, refs[apiRefs.transport_state], now = "NESDI", 5, 1

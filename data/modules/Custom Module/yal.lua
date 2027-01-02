@@ -1830,6 +1830,9 @@ function P.YalinitGlobal()
         arrivalRunwaySnapshot = nil,
         departureContextKey = nil,
         descentEntryObserved = false,
+        descentEntryAltitude = nil,
+        lastLevelAltitude = nil,
+        lastLevelPressureAltitude = nil,
         descentFromAltitude = nil,
         descentFromPressureAltitude = nil,
         goAroundNotified = false,
@@ -9578,6 +9581,8 @@ function P.baselineAutoUnicomRuntimeEvents()
     P.updateAutoUnicomDepartureContext()
     state.sent = {}
     state.descentEntryObserved = false
+    state.descentEntryAltitude = nil
+    state.lastLevelAltitude, state.lastLevelPressureAltitude = nil, nil
     state.descentFromAltitude, state.descentFromPressureAltitude = nil, nil
     state.finalSince = nil
     state.runwayClearSince = nil
@@ -10054,16 +10059,45 @@ end
 function P.updateAutoUnicomCruiseEvent()
     local state = P.autoUnicomRuntime
     if not state then return end
-    if P.getHoldRuntimeState().active then return end
+    if P.getHoldRuntimeState().active then
+        state.lastLevelAltitude, state.lastLevelPressureAltitude = nil, nil
+        return
+    end
     local fmsPhase = P.fmsflightphase and tonumber(get(P.fmsflightphase)) or nil
     local cruiseActive = P.flightstate == def.FLIGHTSTATECRUISE
         and fmsPhase == def.FMSFLIGHTPHASE_CRUISE
     if not cruiseActive then
+        if state.lastLevelAltitude then
+            -- Validate at the phase change, before the descent confirmation delay.
+            if P.flightstate == def.FLIGHTSTATECRUISE and fmsPhase and fmsPhase >= def.FMSFLIGHTPHASE_CRZ_DES then
+                local altitude = tonumber(get(P.altitude_ft)) or tonumber(get(P.altitude))
+                local pressure = P.pressurealtitudeft and tonumber(get(P.pressurealtitudeft))
+                if altitude and pressure and math.abs(altitude - state.lastLevelAltitude) <= 200
+                    and math.abs(pressure - state.lastLevelPressureAltitude) <= 200 then
+                    state.descentFromAltitude = state.lastLevelAltitude
+                    state.descentFromPressureAltitude = state.lastLevelPressureAltitude
+                end
+            end
+            state.lastLevelAltitude, state.lastLevelPressureAltitude = nil, nil
+        end
         state.cruiseInitialized = false
         state.cruiseWaypoint = nil
         state.cruiseVectorActive = false
         state.cruiseLastReportAt = nil
         return
+    end
+
+    -- A return to cruise invalidates an unconfirmed descent.
+    if not state.descentEntryObserved then
+        state.descentFromAltitude, state.descentFromPressureAltitude = nil, nil
+    end
+    local vs = tonumber(get(P.verticalspeed))
+    if vs and autoUnicomCore.isCruiseLevelStable(vs) then
+        local altitude = tonumber(get(P.altitude_ft)) or tonumber(get(P.altitude))
+        local pressure = P.pressurealtitudeft and tonumber(get(P.pressurealtitudeft))
+        if altitude and altitude > 0 and pressure and pressure > 0 then
+            state.lastLevelAltitude, state.lastLevelPressureAltitude = altitude, pressure
+        end
     end
 
     local waypoint, vectorActive, vectorHeading = P.getAutoUnicomNavigationTarget()
@@ -10280,6 +10314,8 @@ function P.updateAutoUnicomDescentEvents()
     if not state.sent["arrival.descent_entry"] then
         if not state.descentEntryObserved then
             state.descentEntryObserved = true
+            -- The retry window starts at confirmation, not at the earlier reported level.
+            state.descentEntryAltitude = altitude
             state.descentFromAltitude = state.descentFromAltitude or altitude
             state.descentFromPressureAltitude = state.descentFromPressureAltitude
                 or (P.pressurealtitudeft and tonumber(get(P.pressurealtitudeft)))
@@ -10290,7 +10326,7 @@ function P.updateAutoUnicomDescentEvents()
             end
         end
         local eventId = P.descentEntryReason == "tod" and "arrival.top_of_descent" or "arrival.on_descent"
-        if math.abs(altitude - state.descentFromAltitude) <= 200 then
+        if math.abs(altitude - state.descentEntryAltitude) <= 200 then
             autoUnicomEventOnce("arrival.descent_entry", eventId)
         else
             state.sent["arrival.descent_entry"] = true -- expired observation, not a historical catch-up
